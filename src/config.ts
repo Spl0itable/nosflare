@@ -155,10 +155,7 @@ export const allowedTags = new Set<string>([
 // Rate limit thresholds
 export const PUBKEY_RATE_LIMIT = { rate: 10 / 60000, capacity: 10 }; // 10 EVENT messages per min
 export const REQ_RATE_LIMIT = { rate: 50 / 60000, capacity: 50 }; // 50 REQ messages per min
-export const excludedRateLimitKinds = new Set<number>([
-  1059
-  // ... kinds to exclude from EVENT rate limiting Ex: 1, 2, 3
-]);
+export const excludedRateLimitKinds = new Set<number>([]);
 
 // Database pruning settings (D1 has a 10GB limit)
 export const DB_PRUNING_ENABLED = true; // Set to false to disable automatic pruning
@@ -196,11 +193,14 @@ export function isEventKindAllowed(kind: number): boolean {
 }
 
 export function containsBlockedContent(event: NostrEvent): boolean {
+  if (blockedContent.size === 0) {
+    return false;
+  }
   const lowercaseContent = (event.content || "").toLowerCase();
   const lowercaseTags = event.tags.map(tag => tag.join("").toLowerCase());
 
   for (const blocked of blockedContent) {
-    const blockedLower = blocked.toLowerCase(); // Checks case-insensitively
+    const blockedLower = blocked.toLowerCase();
     if (
       lowercaseContent.includes(blockedLower) ||
       lowercaseTags.some(tag => tag.includes(blockedLower))

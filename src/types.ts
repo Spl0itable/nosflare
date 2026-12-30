@@ -30,8 +30,19 @@ export interface RelayInfo {
   version: string;
   icon: string;
   limitation?: {
+    max_message_length?: number;
+    max_subscriptions?: number;
+    max_limit?: number;
+    max_subid_length?: number;
+    max_event_tags?: number;
+    max_content_length?: number;
+    min_pow_difficulty?: number;
+    auth_required?: boolean;
     payment_required?: boolean;
     restricted_writes?: boolean;
+    created_at_lower_limit?: number;
+    created_at_upper_limit?: number;
+    default_limit?: number;
     [key: string]: any;
   };
   payments_url?: string;
@@ -104,9 +115,10 @@ export class RateLimiter {
   private refill(): void {
     const now = Date.now();
     const elapsedTime = now - this.lastRefillTime;
-    const tokensToAdd = Math.floor(elapsedTime * this.fillRate);
-    this.tokens = Math.min(this.capacity, this.tokens + tokensToAdd);
-    this.lastRefillTime = now;
+    if (elapsedTime > 0) {
+      this.tokens = Math.min(this.capacity, this.tokens + elapsedTime * this.fillRate);
+      this.lastRefillTime = now;
+    }
   }
 }
 
@@ -192,6 +204,7 @@ export interface DurableObjectState {
 export interface DurableObjectStorage {
   get<T = any>(key: string): Promise<T | undefined>;
   get<T = any>(keys: string[]): Promise<Map<string, T>>;
+  list<T = any>(options?: { prefix?: string; limit?: number }): Promise<Map<string, T>>;
   put<T = any>(key: string, value: T): Promise<void>;
   put(entries: Record<string, any>): Promise<void>;
   delete(key: string): Promise<boolean>;
