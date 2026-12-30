@@ -26,10 +26,34 @@ const {
 // Query optimization constants
 const GLOBAL_MAX_EVENTS = 500;
 const MAX_QUERY_COMPLEXITY = 1000;
-const CHUNK_SIZE = 500;
+// Cloudflare D1 allows at most 100 bound parameters per prepared statement;
+// keep array chunks at 90 to leave headroom for kind/author/time/limit parameters.
+const CHUNK_SIZE = 90;
+
+// Isolate-level database initialization cache to avoid redundant D1 primary round-trips
+let isDbInitialized = false;
+let dbInitPromise: Promise<void> | null = null;
+
+function ensureDatabaseInitialized(db: D1Database, ctx?: ExecutionContext): void {
+  if (isDbInitialized) return;
+  if (!dbInitPromise) {
+    dbInitPromise = initializeDatabase(db)
+      .then(() => {
+        isDbInitialized = true;
+      })
+      .catch(e => {
+        dbInitPromise = null;
+        console.error("DB init error:", e);
+      });
+  }
+  if (ctx) {
+    ctx.waitUntil(dbInitPromise);
+  }
+}
 
 // Database initialization
 async function initializeDatabase(db: D1Database): Promise<void> {
+  if (isDbInitialized) return;
   const dropSession = db.withSession('first-primary');
 
   try {
@@ -97,6 +121,7 @@ async function initializeDatabase(db: D1Database): Promise<void> {
     ).first().catch(() => null);
 
     if (initCheck && initCheck.value === '1') {
+      isDbInitialized = true;
       console.log("Database already initialized");
       return;
     }
@@ -301,6 +326,7 @@ async function initializeDatabase(db: D1Database): Promise<void> {
     await session.prepare("ANALYZE tags").run();
     await session.prepare("ANALYZE event_tags_cache_multi").run();
 
+    isDbInitialized = true;
     console.log("Database initialization completed!");
   } catch (error) {
     console.error("Failed to initialize database:", error);
@@ -311,13 +337,32 @@ async function initializeDatabase(db: D1Database): Promise<void> {
 // Event verification
 async function verifyEventSignature(event: NostrEvent): Promise<boolean> {
   try {
-    const signatureBytes = hexToBytes(event.sig);
+    if (
+      !event ||
+      typeof event.id !== 'string' || !/^[a-f0-9]{64}$/.test(event.id) ||
+      typeof event.pubkey !== 'string' || !/^[a-f0-9]{64}$/.test(event.pubkey) ||
+      typeof event.sig !== 'string' || !/^[a-f0-9]{128}$/.test(event.sig) ||
+      typeof event.created_at !== 'number' || !Number.isSafeInteger(event.created_at) ||
+      typeof event.kind !== 'number' || !Number.isSafeInteger(event.kind) ||
+      !Array.isArray(event.tags) ||
+      typeof event.content !== 'string'
+    ) {
+      return false;
+    }
+
     const serializedEventData = serializeEventForSigning(event);
     const messageHashBuffer = await crypto.subtle.digest(
       "SHA-256",
       new TextEncoder().encode(serializedEventData)
     );
     const messageHash = new Uint8Array(messageHashBuffer);
+
+    // NIP-01: Verify event.id matches the SHA-256 hash of the serialized event
+    if (bytesToHex(messageHash) !== event.id) {
+      return false;
+    }
+
+    const signatureBytes = hexToBytes(event.sig);
     const publicKeyBytes = hexToBytes(event.pubkey);
     return schnorr.verify(signatureBytes, messageHash, publicKeyBytes);
   } catch (error) {
@@ -338,10 +383,12 @@ function serializeEventForSigning(event: NostrEvent): string {
 }
 
 function hexToBytes(hexString: string): Uint8Array {
-  if (hexString.length % 2 !== 0) throw new Error("Invalid hex string");
+  if (typeof hexString !== 'string' || hexString.length % 2 !== 0 || !/^[a-f0-9]+$/i.test(hexString)) {
+    throw new Error("Invalid hex string");
+  }
   const bytes = new Uint8Array(hexString.length / 2);
   for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hexString.substr(i * 2, 2), 16);
+    bytes[i] = parseInt(hexString.substring(i * 2, i * 2 + 2), 16);
   }
   return bytes;
 }
@@ -368,20 +415,26 @@ function shouldCheckForDuplicates(kind: number): boolean {
 // Payment handling
 async function hasPaidForRelay(pubkey: string, env: Env): Promise<boolean | null> {
   if (!PAY_TO_RELAY_ENABLED) return true;
+  const normalizedPubkey = pubkey.toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(normalizedPubkey)) return false;
 
   try {
     const session = env.RELAY_DATABASE.withSession('first-unconstrained');
     const result = await session.prepare(
       "SELECT pubkey FROM paid_pubkeys WHERE pubkey = ? LIMIT 1"
-    ).bind(pubkey).first();
+    ).bind(normalizedPubkey).first();
     return result !== null;
   } catch (error) {
-    console.error(`Error checking paid status for ${pubkey}:`, error);
+    console.error(`Error checking paid status for ${normalizedPubkey}:`, error);
     return null; // null = unknown (DB error), don't cache this
   }
 }
 
 async function savePaidPubkey(pubkey: string, env: Env): Promise<boolean> {
+  const normalizedPubkey = pubkey.toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(normalizedPubkey)) {
+    return false;
+  }
   try {
     const session = env.RELAY_DATABASE.withSession('first-primary');
     await session.prepare(`
@@ -390,15 +443,19 @@ async function savePaidPubkey(pubkey: string, env: Env): Promise<boolean> {
       ON CONFLICT(pubkey) DO UPDATE SET
         paid_at = excluded.paid_at,
         amount_sats = excluded.amount_sats
-    `).bind(pubkey, Math.floor(Date.now() / 1000), RELAY_ACCESS_PRICE_SATS).run();
+    `).bind(normalizedPubkey, Math.floor(Date.now() / 1000), RELAY_ACCESS_PRICE_SATS).run();
     return true;
   } catch (error) {
-    console.error(`Error saving paid pubkey ${pubkey}:`, error);
+    console.error(`Error saving paid pubkey ${normalizedPubkey}:`, error);
     return false;
   }
 }
 
-// Fetches kind 0 event from fallback relay
+// NIP-05 validation cache (pubkey -> { valid, timestamp })
+const nip05ValidationCache = new Map<string, { valid: boolean; timestamp: number }>();
+const NIP05_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+
+// Fetches kind 0 event from fallback relay and verifies its signature
 function fetchEventFromFallbackRelay(pubkey: string): Promise<NostrEvent | null> {
   return new Promise((resolve, reject) => {
     const fallbackRelayUrl = 'wss://relay.primal.net';
@@ -418,7 +475,7 @@ function fetchEventFromFallbackRelay(pubkey: string): Promise<NostrEvent | null>
 
     ws.addEventListener('open', () => {
       console.log("WebSocket connection to fallback relay opened.");
-      const subscriptionId = Math.random().toString(36).substr(2, 9);
+      const subscriptionId = Math.random().toString(36).substring(2, 11);
       const filters = {
         kinds: [0],
         authors: [pubkey],
@@ -428,7 +485,7 @@ function fetchEventFromFallbackRelay(pubkey: string): Promise<NostrEvent | null>
       ws.send(reqMessage);
     });
 
-    ws.addEventListener('message', event => {
+    ws.addEventListener('message', async event => {
       try {
         // @ts-ignore - Cloudflare Workers WebSocket event has data property
         const message = JSON.parse(event.data) as NostrMessage;
@@ -436,8 +493,15 @@ function fetchEventFromFallbackRelay(pubkey: string): Promise<NostrEvent | null>
         // Handle EVENT message
         if (message[0] === "EVENT" && message[1]) {
           const eventData = message[2];
-          if (eventData.kind === 0 && eventData.pubkey === pubkey) {
-            console.log("Received kind 0 event from fallback relay.");
+          if (eventData && eventData.kind === 0 && eventData.pubkey === pubkey) {
+            const isValid = await verifyEventSignature(eventData);
+            if (!isValid) {
+              console.warn(`Invalid signature on fallback relay kind 0 event for ${pubkey}`);
+              closeWebSocket(message[1]);
+              resolve(null);
+              return;
+            }
+            console.log("Received verified kind 0 event from fallback relay.");
             closeWebSocket(message[1]);
             resolve(eventData);
           }
@@ -473,7 +537,7 @@ function fetchEventFromFallbackRelay(pubkey: string): Promise<NostrEvent | null>
         closeWebSocket(null);
         reject(new Error(`No response from fallback relay for pubkey ${pubkey}`));
       }
-    }, 5000);
+    }, 3000);
   });
 }
 
@@ -502,25 +566,38 @@ async function fetchKind0EventForPubkey(pubkey: string, env: Env): Promise<Nostr
 
 // NIP-05 validation
 async function validateNIP05FromKind0(pubkey: string, env: Env): Promise<boolean> {
+  const now = Date.now();
+  const cached = nip05ValidationCache.get(pubkey);
+  if (cached && now - cached.timestamp < NIP05_CACHE_TTL_MS) {
+    return cached.valid;
+  }
+
   try {
     // Fetch kind 0 event for the pubkey
     const metadataEvent = await fetchKind0EventForPubkey(pubkey, env);
 
     if (!metadataEvent) {
       console.error(`No kind 0 metadata event found for pubkey: ${pubkey}`);
+      nip05ValidationCache.set(pubkey, { valid: false, timestamp: now });
       return false;
     }
 
     const metadata = JSON.parse(metadataEvent.content);
     const nip05Address = metadata.nip05;
 
-    if (!nip05Address) {
+    if (!nip05Address || typeof nip05Address !== 'string') {
       console.error(`No NIP-05 address found in kind 0 for pubkey: ${pubkey}`);
+      nip05ValidationCache.set(pubkey, { valid: false, timestamp: now });
       return false;
     }
 
     // Validate the NIP-05 address
     const isValid = await validateNIP05(nip05Address, pubkey);
+    if (nip05ValidationCache.size > 2000) {
+      const oldestKey = nip05ValidationCache.keys().next().value;
+      if (oldestKey) nip05ValidationCache.delete(oldestKey);
+    }
+    nip05ValidationCache.set(pubkey, { valid: isValid, timestamp: now });
     return isValid;
 
   } catch (error) {
@@ -529,43 +606,94 @@ async function validateNIP05FromKind0(pubkey: string, env: Env): Promise<boolean
   }
 }
 
+function isSafePublicDomain(domain: string): boolean {
+  if (!domain || domain.length > 253) return false;
+  const lower = domain.toLowerCase();
+  if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(lower)) {
+    return false;
+  }
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower.endsWith('.arpa')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 async function validateNIP05(nip05Address: string, pubkey: string): Promise<boolean> {
   try {
-    const [name, domain] = nip05Address.split('@');
-
-    if (!domain) {
+    const parts = nip05Address.trim().split('@');
+    if (parts.length !== 2) {
       throw new Error(`Invalid NIP-05 address format: ${nip05Address}`);
     }
+    const [rawName, rawDomain] = parts;
+    const name = rawName.trim();
+    const domain = rawDomain.trim().toLowerCase();
 
-    // Check blocked/allowed domains
-    if (blockedNip05Domains.has(domain)) {
-      console.error(`NIP-05 domain is blocked: ${domain}`);
-      return false;
+    if (!name || name.length > 64 || !/^[a-z0-9-_.]+$/i.test(name)) {
+      throw new Error(`Invalid NIP-05 name: ${name}`);
+    }
+    if (!isSafePublicDomain(domain)) {
+      throw new Error(`Invalid NIP-05 domain: ${domain}`);
     }
 
-    if (allowedNip05Domains.size > 0 && !allowedNip05Domains.has(domain)) {
-      console.error(`NIP-05 domain is not allowed: ${domain}`);
-      return false;
+    // Check blocked/allowed domains (case-insensitive)
+    for (const blocked of blockedNip05Domains) {
+      if (blocked.toLowerCase() === domain) {
+        console.error(`NIP-05 domain is blocked: ${domain}`);
+        return false;
+      }
     }
 
-    // Fetch the NIP-05 data
-    const url = `https://${domain}/.well-known/nostr.json?name=${name}`;
-    const response = await fetch(url);
+    if (allowedNip05Domains.size > 0) {
+      let allowed = false;
+      for (const d of allowedNip05Domains) {
+        if (d.toLowerCase() === domain) {
+          allowed = true;
+          break;
+        }
+      }
+      if (!allowed) {
+        console.error(`NIP-05 domain is not allowed: ${domain}`);
+        return false;
+      }
+    }
+
+    // Fetch the NIP-05 data with timeout and redirect protection
+    const url = `https://${domain}/.well-known/nostr.json?name=${encodeURIComponent(name)}`;
+    const response = await fetch(url, {
+      signal: AbortSignal.timeout(3000),
+      redirect: 'error',
+      headers: { 'Accept': 'application/json' }
+    });
 
     if (!response.ok) {
       console.error(`Failed to fetch NIP-05 data from ${url}: ${response.statusText}`);
       return false;
     }
 
-    const nip05Data = await response.json() as Nip05Response;
+    const text = await response.text();
+    if (text.length > 65536) {
+      console.error(`NIP-05 response too large from ${url}`);
+      return false;
+    }
 
-    if (!nip05Data.names || !nip05Data.names[name]) {
+    const nip05Data = JSON.parse(text) as Nip05Response;
+    if (!nip05Data || typeof nip05Data.names !== 'object' || nip05Data.names === null) {
+      return false;
+    }
+
+    const nip05Pubkey = nip05Data.names[name] ?? nip05Data.names[name.toLowerCase()];
+    if (!nip05Pubkey || typeof nip05Pubkey !== 'string') {
       console.error(`NIP-05 data does not contain a matching public key for ${name}`);
       return false;
     }
 
-    const nip05Pubkey = nip05Data.names[name];
-    return nip05Pubkey === pubkey;
+    return nip05Pubkey.toLowerCase() === pubkey.toLowerCase();
 
   } catch (error) {
     console.error(`Error validating NIP-05 address: ${error}`);

@@ -2381,8 +2381,8 @@ var rateLimiter = class {
   }
   refill() {
     const now = Date.now();
-    const elapsedTime = now - this.lastRefillTime;
-    const tokensToAdd = Math.floor(elapsedTime * this.fillRate);
+    const elapsedTime = Math.max(0, now - this.lastRefillTime);
+    const tokensToAdd = elapsedTime * this.fillRate;
     this.tokens = Math.min(this.capacity, this.tokens + tokensToAdd);
     this.lastRefillTime = now;
   }
@@ -2612,6 +2612,14 @@ async function blastToSingleRelay(event, relayUrl) {
 
 async function verifyEventSignature(event) {
   try {
+    if (
+      !event ||
+      typeof event.id !== "string" || !/^[a-f0-9]{64}$/.test(event.id) ||
+      typeof event.pubkey !== "string" || !/^[a-f0-9]{64}$/.test(event.pubkey) ||
+      typeof event.sig !== "string" || !/^[a-f0-9]{128}$/.test(event.sig)
+    ) {
+      return false;
+    }
     const signatureBytes = hexToBytes2(event.sig);
     const serializedEventData = serializeEventForSigning(event);
     const messageHashBuffer = await crypto.subtle.digest(
@@ -2619,6 +2627,10 @@ async function verifyEventSignature(event) {
       new TextEncoder().encode(serializedEventData)
     );
     const messageHash = new Uint8Array(messageHashBuffer);
+    const computedId = Array.from(messageHash).map((b) => b.toString(16).padStart(2, "0")).join("");
+    if (computedId !== event.id) {
+      return false;
+    }
     const publicKeyBytes = hexToBytes2(event.pubkey);
     const signatureIsValid = schnorr.verify(signatureBytes, messageHash, publicKeyBytes);
     return signatureIsValid;
@@ -2641,10 +2653,12 @@ function serializeEventForSigning(event) {
 }
 
 function hexToBytes2(hexString) {
-  if (hexString.length % 2 !== 0) throw new Error("Invalid hex string");
+  if (typeof hexString !== "string" || hexString.length % 2 !== 0 || !/^[a-f0-9]+$/i.test(hexString)) {
+    throw new Error("Invalid hex string");
+  }
   const bytes2 = new Uint8Array(hexString.length / 2);
   for (let i = 0; i < bytes2.length; i++) {
-    bytes2[i] = parseInt(hexString.substr(i * 2, 2), 16);
+    bytes2[i] = parseInt(hexString.substring(i * 2, i * 2 + 2), 16);
   }
   return bytes2;
 }
