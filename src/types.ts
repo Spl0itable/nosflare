@@ -56,6 +56,7 @@ export interface QueryResult {
 export interface Env {
   RELAY_DATABASE: D1Database;
   RELAY_WEBSOCKET: DurableObjectNamespace;
+  WEBHOOK_SECRET?: string;
 }
 
 // Durable Object types
@@ -85,9 +86,9 @@ export class RateLimiter {
   private capacity: number;
   private fillRate: number;
 
-  constructor(rate: number, capacity: number) {
-    this.tokens = capacity;
-    this.lastRefillTime = Date.now();
+  constructor(rate: number, capacity: number, initialTokens?: number, initialLastRefillTime?: number) {
+    this.tokens = initialTokens !== undefined ? Math.min(capacity, Math.max(0, initialTokens)) : capacity;
+    this.lastRefillTime = initialLastRefillTime !== undefined ? initialLastRefillTime : Date.now();
     this.capacity = capacity;
     this.fillRate = rate;
   }
@@ -101,10 +102,18 @@ export class RateLimiter {
     return true;
   }
 
+  getState(): { tokens: number; lastRefillTime: number } {
+    this.refill();
+    return {
+      tokens: this.tokens,
+      lastRefillTime: this.lastRefillTime
+    };
+  }
+
   private refill(): void {
     const now = Date.now();
-    const elapsedTime = now - this.lastRefillTime;
-    const tokensToAdd = Math.floor(elapsedTime * this.fillRate);
+    const elapsedTime = Math.max(0, now - this.lastRefillTime);
+    const tokensToAdd = elapsedTime * this.fillRate;
     this.tokens = Math.min(this.capacity, this.tokens + tokensToAdd);
     this.lastRefillTime = now;
   }

@@ -26,7 +26,20 @@ const {
 // Query optimization constants
 const GLOBAL_MAX_EVENTS = 500;
 const MAX_QUERY_COMPLEXITY = 1000;
-const CHUNK_SIZE = 500;
+const CHUNK_SIZE = 90;
+
+// In-memory isolate cache for database initialization
+let dbInitPromise: Promise<void> | null = null;
+
+function ensureDatabaseInitialized(db: D1Database): Promise<void> {
+  if (!dbInitPromise) {
+    dbInitPromise = initializeDatabase(db).catch((err) => {
+      dbInitPromise = null;
+      throw err;
+    });
+  }
+  return dbInitPromise;
+}
 
 // Database initialization
 async function initializeDatabase(db: D1Database): Promise<void> {
@@ -311,13 +324,30 @@ async function initializeDatabase(db: D1Database): Promise<void> {
 // Event verification
 async function verifyEventSignature(event: NostrEvent): Promise<boolean> {
   try {
-    const signatureBytes = hexToBytes(event.sig);
+    if (
+      !event ||
+      typeof event.id !== "string" || !/^[a-f0-9]{64}$/.test(event.id) ||
+      typeof event.pubkey !== "string" || !/^[a-f0-9]{64}$/.test(event.pubkey) ||
+      typeof event.sig !== "string" || !/^[a-f0-9]{128}$/.test(event.sig) ||
+      typeof event.created_at !== "number" || !Number.isSafeInteger(event.created_at) ||
+      typeof event.kind !== "number" || !Number.isSafeInteger(event.kind) ||
+      !Array.isArray(event.tags) ||
+      typeof event.content !== "string"
+    ) {
+      return false;
+    }
+
     const serializedEventData = serializeEventForSigning(event);
     const messageHashBuffer = await crypto.subtle.digest(
       "SHA-256",
       new TextEncoder().encode(serializedEventData)
     );
     const messageHash = new Uint8Array(messageHashBuffer);
+    if (bytesToHex(messageHash) !== event.id) {
+      return false;
+    }
+
+    const signatureBytes = hexToBytes(event.sig);
     const publicKeyBytes = hexToBytes(event.pubkey);
     return schnorr.verify(signatureBytes, messageHash, publicKeyBytes);
   } catch (error) {
@@ -338,10 +368,12 @@ function serializeEventForSigning(event: NostrEvent): string {
 }
 
 function hexToBytes(hexString: string): Uint8Array {
-  if (hexString.length % 2 !== 0) throw new Error("Invalid hex string");
+  if (typeof hexString !== "string" || hexString.length === 0 || hexString.length % 2 !== 0 || !/^[a-f0-9]+$/i.test(hexString)) {
+    throw new Error("Invalid hex string");
+  }
   const bytes = new Uint8Array(hexString.length / 2);
   for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hexString.substr(i * 2, 2), 16);
+    bytes[i] = parseInt(hexString.substring(i * 2, i * 2 + 2), 16);
   }
   return bytes;
 }
@@ -369,19 +401,29 @@ function shouldCheckForDuplicates(kind: number): boolean {
 async function hasPaidForRelay(pubkey: string, env: Env): Promise<boolean | null> {
   if (!PAY_TO_RELAY_ENABLED) return true;
 
+  const normalizedPubkey = (pubkey || "").toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(normalizedPubkey)) {
+    return false;
+  }
+
   try {
     const session = env.RELAY_DATABASE.withSession('first-unconstrained');
     const result = await session.prepare(
-      "SELECT pubkey FROM paid_pubkeys WHERE pubkey = ? LIMIT 1"
-    ).bind(pubkey).first();
+      "SELECT pubkey FROM paid_pubkeys WHERE LOWER(pubkey) = ? LIMIT 1"
+    ).bind(normalizedPubkey).first();
     return result !== null;
   } catch (error) {
-    console.error(`Error checking paid status for ${pubkey}:`, error);
+    console.error(`Error checking paid status for ${normalizedPubkey}:`, error);
     return null; // null = unknown (DB error), don't cache this
   }
 }
 
 async function savePaidPubkey(pubkey: string, env: Env): Promise<boolean> {
+  const normalizedPubkey = (pubkey || "").toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(normalizedPubkey)) {
+    return false;
+  }
+
   try {
     const session = env.RELAY_DATABASE.withSession('first-primary');
     await session.prepare(`
@@ -390,12 +432,237 @@ async function savePaidPubkey(pubkey: string, env: Env): Promise<boolean> {
       ON CONFLICT(pubkey) DO UPDATE SET
         paid_at = excluded.paid_at,
         amount_sats = excluded.amount_sats
-    `).bind(pubkey, Math.floor(Date.now() / 1000), RELAY_ACCESS_PRICE_SATS).run();
+    `).bind(normalizedPubkey, Math.floor(Date.now() / 1000), RELAY_ACCESS_PRICE_SATS).run();
     return true;
   } catch (error) {
-    console.error(`Error saving paid pubkey ${pubkey}:`, error);
+    console.error(`Error saving paid pubkey ${normalizedPubkey}:`, error);
     return false;
   }
+}
+
+// Bech32 npub decoding and NIP-57 zap verification helpers
+const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+function decodeNpubToHex(npubOrHex: string): string | null {
+  if (!npubOrHex || typeof npubOrHex !== "string") return null;
+  const trimmed = npubOrHex.trim().toLowerCase();
+  if (/^[a-f0-9]{64}$/.test(trimmed)) return trimmed;
+  if (!trimmed.startsWith("npub1")) return null;
+
+  const dataPart = trimmed.slice(5);
+  if (dataPart.length < 58) return null;
+
+  const values: number[] = [];
+  for (let i = 0; i < dataPart.length - 6; i++) {
+    const idx = BECH32_CHARSET.indexOf(dataPart[i]);
+    if (idx === -1) return null;
+    values.push(idx);
+  }
+
+  // Convert 5-bit words to 8-bit bytes
+  let acc = 0;
+  let bits = 0;
+  const bytes: number[] = [];
+  for (const value of values) {
+    acc = (acc << 5) | value;
+    bits += 5;
+    while (bits >= 8) {
+      bits -= 8;
+      bytes.push((acc >> bits) & 0xff);
+    }
+  }
+
+  if (bytes.length !== 32) return null;
+  return bytesToHex(new Uint8Array(bytes));
+}
+
+function parseBolt11AmountMsats(bolt11: string): number | null {
+  if (!bolt11 || typeof bolt11 !== "string") return null;
+  const lower = bolt11.trim().toLowerCase();
+  const sepIndex = lower.lastIndexOf("1");
+  if (sepIndex <= 4) return null;
+  const hrp = lower.slice(0, sepIndex);
+  const match = hrp.match(/^ln(?:bc|tb|bcrt)(\d+)([munp])?$/);
+  if (!match) return null;
+  const amount = parseInt(match[1], 10);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const multiplier = match[2];
+  switch (multiplier) {
+    case "m":
+      return amount * 100_000_000;
+    case "u":
+      return amount * 100_000;
+    case "n":
+      return amount * 100;
+    case "p":
+      return Math.floor(amount / 10);
+    default:
+      return amount * 100_000_000_000;
+  }
+}
+
+function timingSafeEqualString(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const aBytes = enc.encode(a);
+  const bBytes = enc.encode(b);
+  if (aBytes.length !== bBytes.length) return false;
+  let diff = 0;
+  for (let i = 0; i < aBytes.length; i++) {
+    diff |= aBytes[i] ^ bBytes[i];
+  }
+  return diff === 0;
+}
+
+async function verifyNip57ZapReceipt(
+  zapReceipt: NostrEvent,
+  payerPubkey: string,
+  recipientPubkey: string,
+  minAmountSats: number
+): Promise<boolean> {
+  try {
+    if (!zapReceipt || zapReceipt.kind !== 9735) return false;
+    if (!(await verifyEventSignature(zapReceipt))) return false;
+
+    const pTag = zapReceipt.tags.find((t) => Array.isArray(t) && t[0] === "p")?.[1]?.toLowerCase();
+    if (!pTag || pTag !== recipientPubkey.toLowerCase()) return false;
+
+    const descTag = zapReceipt.tags.find((t) => Array.isArray(t) && t[0] === "description")?.[1];
+    if (!descTag) return false;
+
+    const zapRequest = JSON.parse(descTag) as NostrEvent;
+    if (!zapRequest || zapRequest.kind !== 9734) return false;
+    if (zapRequest.pubkey.toLowerCase() !== payerPubkey.toLowerCase()) return false;
+    if (!(await verifyEventSignature(zapRequest))) return false;
+
+    const reqPTag = zapRequest.tags.find((t) => Array.isArray(t) && t[0] === "p")?.[1]?.toLowerCase();
+    if (!reqPTag || reqPTag !== recipientPubkey.toLowerCase()) return false;
+
+    const requiredMsats = Math.max(1, minAmountSats) * 1000;
+    const reqAmountStr = zapRequest.tags.find((t) => Array.isArray(t) && t[0] === "amount")?.[1];
+    const reqAmountMsats = reqAmountStr ? parseInt(reqAmountStr, 10) : null;
+
+    const bolt11 = zapReceipt.tags.find((t) => Array.isArray(t) && t[0] === "bolt11")?.[1];
+    const bolt11Msats = bolt11 ? parseBolt11AmountMsats(bolt11) : null;
+
+    if (bolt11Msats !== null && bolt11Msats < requiredMsats) return false;
+    if (reqAmountMsats !== null && (!Number.isFinite(reqAmountMsats) || reqAmountMsats < requiredMsats)) return false;
+    if (bolt11Msats !== null && reqAmountMsats !== null && bolt11Msats !== reqAmountMsats) return false;
+    if (bolt11Msats === null && reqAmountMsats === null) return false;
+
+    return true;
+  } catch (error) {
+    console.error("Error verifying NIP-57 zap receipt:", error);
+    return false;
+  }
+}
+
+async function fetchZapReceiptsFromRelay(relayUrl: string, recipientPubkey: string, since: number): Promise<NostrEvent[]> {
+  return new Promise((resolve) => {
+    const events: NostrEvent[] = [];
+    let settled = false;
+    let ws: WebSocket | null = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      try {
+        if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+      } catch (_) {}
+      resolve(events);
+    };
+
+    const timer = setTimeout(finish, 3500);
+
+    try {
+      ws = new WebSocket(relayUrl);
+      const subId = "zap-" + Math.random().toString(36).substring(2, 10);
+
+      ws.addEventListener("open", () => {
+        try {
+          ws?.send(JSON.stringify([
+            "REQ",
+            subId,
+            { kinds: [9735], "#p": [recipientPubkey], since, limit: 50 }
+          ]));
+        } catch (_) {
+          clearTimeout(timer);
+          finish();
+        }
+      });
+
+      ws.addEventListener("message", (ev: any) => {
+        try {
+          const msg = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data));
+          if (Array.isArray(msg)) {
+            if (msg[0] === "EVENT" && msg[2] && msg[2].kind === 9735) {
+              events.push(msg[2] as NostrEvent);
+            } else if (msg[0] === "EOSE" || msg[0] === "CLOSED") {
+              clearTimeout(timer);
+              finish();
+            }
+          }
+        } catch (_) {}
+      });
+
+      ws.addEventListener("error", () => {
+        clearTimeout(timer);
+        finish();
+      });
+
+      ws.addEventListener("close", () => {
+        clearTimeout(timer);
+        finish();
+      });
+    } catch (_) {
+      clearTimeout(timer);
+      finish();
+    }
+  });
+}
+
+async function findVerifiedZapReceipt(
+  payerPubkey: string,
+  recipientPubkey: string,
+  minAmountSats: number,
+  env: Env,
+  candidateReceipt?: NostrEvent | null
+): Promise<NostrEvent | null> {
+  if (candidateReceipt && (await verifyNip57ZapReceipt(candidateReceipt, payerPubkey, recipientPubkey, minAmountSats))) {
+    return candidateReceipt;
+  }
+
+  // Check local D1 database for recent kind 9735 zap receipts
+  try {
+    const localResult = await queryEvents(
+      [{ kinds: [9735], "#p": [recipientPubkey], since: Math.floor(Date.now() / 1000) - 86400, limit: 50 }],
+      "first-unconstrained",
+      env
+    );
+    for (const ev of localResult.events) {
+      if (await verifyNip57ZapReceipt(ev, payerPubkey, recipientPubkey, minAmountSats)) {
+        return ev;
+      }
+    }
+  } catch (_) {}
+
+  // Check zap relays configured on the landing page
+  const zapRelays = ["wss://relay.primal.net", "wss://relay.damus.io", "wss://relay.nostr.band"];
+  const since = Math.floor(Date.now() / 1000) - 3600;
+  const relayResults = await Promise.allSettled(
+    zapRelays.map((r) => fetchZapReceiptsFromRelay(r, recipientPubkey, since))
+  );
+
+  for (const res of relayResults) {
+    if (res.status === "fulfilled") {
+      for (const ev of res.value) {
+        if (await verifyNip57ZapReceipt(ev, payerPubkey, recipientPubkey, minAmountSats)) {
+          return ev;
+        }
+      }
+    }
+  }
+
+  return null;
 }
 
 // Fetches kind 0 event from fallback relay
