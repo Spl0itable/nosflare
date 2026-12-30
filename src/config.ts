@@ -182,10 +182,11 @@ export const pruneProtectedKinds = new Set<number>([
 import { NostrEvent } from './types';
 
 export function isPubkeyAllowed(pubkey: string): boolean {
-  if (allowedPubkeys.size > 0 && !allowedPubkeys.has(pubkey)) {
+  const normalized = pubkey.toLowerCase();
+  if (allowedPubkeys.size > 0 && !allowedPubkeys.has(normalized) && !allowedPubkeys.has(pubkey)) {
     return false;
   }
-  return !blockedPubkeys.has(pubkey);
+  return !blockedPubkeys.has(normalized) && !blockedPubkeys.has(pubkey);
 }
 
 export function isEventKindAllowed(kind: number): boolean {
@@ -196,15 +197,22 @@ export function isEventKindAllowed(kind: number): boolean {
 }
 
 export function containsBlockedContent(event: NostrEvent): boolean {
+  if (blockedContent.size === 0) {
+    return false;
+  }
   const lowercaseContent = (event.content || "").toLowerCase();
-  const lowercaseTags = event.tags.map(tag => tag.join("").toLowerCase());
+  let lowercaseTags: string[] | null = null;
 
   for (const blocked of blockedContent) {
-    const blockedLower = blocked.toLowerCase(); // Checks case-insensitively
-    if (
-      lowercaseContent.includes(blockedLower) ||
-      lowercaseTags.some(tag => tag.includes(blockedLower))
-    ) {
+    if (!blocked) continue;
+    const blockedLower = blocked.toLowerCase();
+    if (lowercaseContent.includes(blockedLower)) {
+      return true;
+    }
+    if (lowercaseTags === null) {
+      lowercaseTags = event.tags.map(tag => tag.join("").toLowerCase());
+    }
+    if (lowercaseTags.some(tag => tag.includes(blockedLower))) {
       return true;
     }
   }

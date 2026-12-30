@@ -23,13 +23,29 @@ const {
   pruneProtectedKinds,
 } = config;
 
-// Query optimization constants
 const GLOBAL_MAX_EVENTS = 500;
 const MAX_QUERY_COMPLEXITY = 1000;
-const CHUNK_SIZE = 500;
+const CHUNK_SIZE = 80;
+const D1_PARAM_CHUNK_SIZE = 80;
 
-// Database initialization
+let dbInitialized = false;
+let dbInitPromise: Promise<void> | null = null;
+
 async function initializeDatabase(db: D1Database): Promise<void> {
+  if (dbInitialized) return;
+  if (dbInitPromise) return dbInitPromise;
+  dbInitPromise = (async () => {
+    try {
+      await runDatabaseInitialization(db);
+      dbInitialized = true;
+    } finally {
+      dbInitPromise = null;
+    }
+  })();
+  return dbInitPromise;
+}
+
+async function runDatabaseInitialization(db: D1Database): Promise<void> {
   const dropSession = db.withSession('first-primary');
 
   try {
@@ -308,16 +324,37 @@ async function initializeDatabase(db: D1Database): Promise<void> {
   }
 }
 
-// Event verification
+const HEX_TABLE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+
 async function verifyEventSignature(event: NostrEvent): Promise<boolean> {
   try {
-    const signatureBytes = hexToBytes(event.sig);
+    if (
+      !event ||
+      typeof event.id !== 'string' || !/^[a-f0-9]{64}$/.test(event.id) ||
+      typeof event.pubkey !== 'string' || !/^[a-f0-9]{64}$/.test(event.pubkey) ||
+      typeof event.sig !== 'string' || !/^[a-f0-9]{128}$/.test(event.sig) ||
+      typeof event.created_at !== 'number' || !Number.isSafeInteger(event.created_at) ||
+      typeof event.kind !== 'number' || !Number.isSafeInteger(event.kind) || event.kind < 0 || event.kind > 65535 ||
+      !Array.isArray(event.tags) ||
+      typeof event.content !== 'string'
+    ) {
+      return false;
+    }
+    for (const tag of event.tags) {
+      if (!Array.isArray(tag) || !tag.every(item => typeof item === 'string')) {
+        return false;
+      }
+    }
     const serializedEventData = serializeEventForSigning(event);
     const messageHashBuffer = await crypto.subtle.digest(
       "SHA-256",
       new TextEncoder().encode(serializedEventData)
     );
     const messageHash = new Uint8Array(messageHashBuffer);
+    if (bytesToHex(messageHash) !== event.id) {
+      return false;
+    }
+    const signatureBytes = hexToBytes(event.sig);
     const publicKeyBytes = hexToBytes(event.pubkey);
     return schnorr.verify(signatureBytes, messageHash, publicKeyBytes);
   } catch (error) {
@@ -338,16 +375,59 @@ function serializeEventForSigning(event: NostrEvent): string {
 }
 
 function hexToBytes(hexString: string): Uint8Array {
-  if (hexString.length % 2 !== 0) throw new Error("Invalid hex string");
+  if (typeof hexString !== 'string' || hexString.length % 2 !== 0) {
+    throw new Error("Invalid hex string");
+  }
   const bytes = new Uint8Array(hexString.length / 2);
   for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hexString.substr(i * 2, 2), 16);
+    const byte = parseInt(hexString.slice(i * 2, i * 2 + 2), 16);
+    if (Number.isNaN(byte)) {
+      throw new Error("Invalid hex string");
+    }
+    bytes[i] = byte;
   }
   return bytes;
 }
 
 function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes).map(byte => byte.toString(16).padStart(2, '0')).join('');
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += HEX_TABLE[bytes[i]];
+  }
+  return out;
+}
+
+function getEventExpiration(event: NostrEvent): number | null {
+  if (!Array.isArray(event.tags)) return null;
+  const expTag = event.tags.find(t => Array.isArray(t) && t[0] === 'expiration' && typeof t[1] === 'string');
+  if (!expTag) return null;
+  if (!/^\d+$/.test(expTag[1])) return NaN;
+  const exp = Number(expTag[1]);
+  return Number.isSafeInteger(exp) ? exp : NaN;
+}
+
+function isEventExpired(event: NostrEvent, nowSec: number = Math.floor(Date.now() / 1000)): boolean {
+  const exp = getEventExpiration(event);
+  if (exp === null) return false;
+  if (Number.isNaN(exp)) return true;
+  return exp <= nowSec;
+}
+
+function countLeadingZeroBits(hexId: string): number {
+  let count = 0;
+  for (let i = 0; i < hexId.length; i++) {
+    const nibble = parseInt(hexId[i], 16);
+    if (Number.isNaN(nibble)) return 0;
+    if (nibble === 0) {
+      count += 4;
+    } else {
+      if (nibble < 2) count += 3;
+      else if (nibble < 4) count += 2;
+      else if (nibble < 8) count += 1;
+      break;
+    }
+  }
+  return count;
 }
 
 // Content hashing for anti-spam
@@ -365,23 +445,27 @@ function shouldCheckForDuplicates(kind: number): boolean {
   return enableAntiSpam && antiSpamKinds.has(kind);
 }
 
-// Payment handling
 async function hasPaidForRelay(pubkey: string, env: Env): Promise<boolean | null> {
   if (!PAY_TO_RELAY_ENABLED) return true;
+  const normalizedPubkey = pubkey.toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(normalizedPubkey)) return false;
 
   try {
     const session = env.RELAY_DATABASE.withSession('first-unconstrained');
     const result = await session.prepare(
       "SELECT pubkey FROM paid_pubkeys WHERE pubkey = ? LIMIT 1"
-    ).bind(pubkey).first();
+    ).bind(normalizedPubkey).first();
     return result !== null;
   } catch (error) {
-    console.error(`Error checking paid status for ${pubkey}:`, error);
-    return null; // null = unknown (DB error), don't cache this
+    console.error(`Error checking paid status for ${normalizedPubkey}:`, error);
+    return null;
   }
 }
 
 async function savePaidPubkey(pubkey: string, env: Env): Promise<boolean> {
+  const normalizedPubkey = pubkey.toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(normalizedPubkey)) return false;
+
   try {
     const session = env.RELAY_DATABASE.withSession('first-primary');
     await session.prepare(`
@@ -390,35 +474,47 @@ async function savePaidPubkey(pubkey: string, env: Env): Promise<boolean> {
       ON CONFLICT(pubkey) DO UPDATE SET
         paid_at = excluded.paid_at,
         amount_sats = excluded.amount_sats
-    `).bind(pubkey, Math.floor(Date.now() / 1000), RELAY_ACCESS_PRICE_SATS).run();
+    `).bind(normalizedPubkey, Math.floor(Date.now() / 1000), RELAY_ACCESS_PRICE_SATS).run();
     return true;
   } catch (error) {
-    console.error(`Error saving paid pubkey ${pubkey}:`, error);
+    console.error(`Error saving paid pubkey ${normalizedPubkey}:`, error);
     return false;
   }
 }
 
-// Fetches kind 0 event from fallback relay
 function fetchEventFromFallbackRelay(pubkey: string): Promise<NostrEvent | null> {
   return new Promise((resolve, reject) => {
     const fallbackRelayUrl = 'wss://relay.primal.net';
     const ws = new WebSocket(fallbackRelayUrl);
     let hasClosed = false;
 
+    const timeoutId = setTimeout(() => {
+      if (!hasClosed) {
+        console.log('Timeout reached. Closing WebSocket connection to fallback relay.');
+        closeWebSocket(null);
+        reject(new Error(`No response from fallback relay for pubkey ${pubkey}`));
+      }
+    }, 5000);
+
     const closeWebSocket = (subscriptionId: string | null) => {
-      if (!hasClosed && ws.readyState === WebSocket.OPEN) {
-        if (subscriptionId) {
-          ws.send(JSON.stringify(["CLOSE", subscriptionId]));
-        }
-        ws.close();
+      clearTimeout(timeoutId);
+      if (!hasClosed) {
         hasClosed = true;
-        console.log('WebSocket connection to fallback relay closed');
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            if (subscriptionId) {
+              ws.send(JSON.stringify(["CLOSE", subscriptionId]));
+            }
+            ws.close();
+          } catch (_) {}
+          console.log('WebSocket connection to fallback relay closed');
+        }
       }
     };
 
     ws.addEventListener('open', () => {
       console.log("WebSocket connection to fallback relay opened.");
-      const subscriptionId = Math.random().toString(36).substr(2, 9);
+      const subscriptionId = Math.random().toString(36).slice(2, 11);
       const filters = {
         kinds: [0],
         authors: [pubkey],
@@ -428,52 +524,48 @@ function fetchEventFromFallbackRelay(pubkey: string): Promise<NostrEvent | null>
       ws.send(reqMessage);
     });
 
-    ws.addEventListener('message', event => {
+    ws.addEventListener('message', async event => {
       try {
-        // @ts-ignore - Cloudflare Workers WebSocket event has data property
-        const message = JSON.parse(event.data) as NostrMessage;
+        const message = JSON.parse((event as any).data) as NostrMessage;
 
-        // Handle EVENT message
         if (message[0] === "EVENT" && message[1]) {
           const eventData = message[2];
-          if (eventData.kind === 0 && eventData.pubkey === pubkey) {
-            console.log("Received kind 0 event from fallback relay.");
+          if (eventData && eventData.kind === 0 && eventData.pubkey === pubkey) {
             closeWebSocket(message[1]);
-            resolve(eventData);
+            const valid = await verifyEventSignature(eventData);
+            if (valid && !isEventExpired(eventData)) {
+              console.log("Received verified kind 0 event from fallback relay.");
+              resolve(eventData);
+            } else {
+              console.error(`Invalid signature on fallback kind 0 event for pubkey ${pubkey}`);
+              resolve(null);
+            }
           }
-        }
-
-        // Handle EOSE message
-        else if (message[0] === "EOSE") {
+        } else if (message[0] === "EOSE") {
           console.log("EOSE received from fallback relay, no kind 0 event found.");
           closeWebSocket(message[1]);
           resolve(null);
         }
       } catch (error) {
         console.error(`Error processing fallback relay event for pubkey ${pubkey}: ${error}`);
+        closeWebSocket(null);
         reject(error);
       }
     });
 
     ws.addEventListener('error', (error: Event) => {
+      clearTimeout(timeoutId);
       console.error(`WebSocket error with fallback relay:`, error);
-      ws.close();
+      try { ws.close(); } catch (_) {}
       hasClosed = true;
       reject(error);
     });
 
     ws.addEventListener('close', () => {
+      clearTimeout(timeoutId);
       hasClosed = true;
       console.log('Fallback relay WebSocket connection closed.');
     });
-
-    setTimeout(() => {
-      if (!hasClosed) {
-        console.log('Timeout reached. Closing WebSocket connection to fallback relay.');
-        closeWebSocket(null);
-        reject(new Error(`No response from fallback relay for pubkey ${pubkey}`));
-      }
-    }, 5000);
   });
 }
 
@@ -529,15 +621,37 @@ async function validateNIP05FromKind0(pubkey: string, env: Env): Promise<boolean
   }
 }
 
+function isSafePublicDomain(domain: string): boolean {
+  if (!domain || domain.length > 253) return false;
+  const lower = domain.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower.endsWith('.arpa') ||
+    lower.includes(':') ||
+    /^\d+\.\d+\.\d+\.\d+$/.test(lower)
+  ) {
+    return false;
+  }
+  return /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(lower);
+}
+
 async function validateNIP05(nip05Address: string, pubkey: string): Promise<boolean> {
   try {
-    const [name, domain] = nip05Address.split('@');
+    if (typeof nip05Address !== 'string') return false;
+    const parts = nip05Address.trim().split('@');
+    if (parts.length !== 2) {
+      throw new Error(`Invalid NIP-05 address format: ${nip05Address}`);
+    }
+    const name = parts[0];
+    const domain = parts[1].toLowerCase();
 
-    if (!domain) {
+    if (!name || name.length > 64 || !/^[a-z0-9-_.]+$/i.test(name) || !isSafePublicDomain(domain)) {
       throw new Error(`Invalid NIP-05 address format: ${nip05Address}`);
     }
 
-    // Check blocked/allowed domains
     if (blockedNip05Domains.has(domain)) {
       console.error(`NIP-05 domain is blocked: ${domain}`);
       return false;
@@ -548,9 +662,11 @@ async function validateNIP05(nip05Address: string, pubkey: string): Promise<bool
       return false;
     }
 
-    // Fetch the NIP-05 data
-    const url = `https://${domain}/.well-known/nostr.json?name=${name}`;
-    const response = await fetch(url);
+    const url = `https://${domain}/.well-known/nostr.json?name=${encodeURIComponent(name)}`;
+    const response = await fetch(url, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(4000)
+    });
 
     if (!response.ok) {
       console.error(`Failed to fetch NIP-05 data from ${url}: ${response.statusText}`);
@@ -558,14 +674,17 @@ async function validateNIP05(nip05Address: string, pubkey: string): Promise<bool
     }
 
     const nip05Data = await response.json() as Nip05Response;
+    if (!nip05Data || typeof nip05Data.names !== 'object' || !nip05Data.names) {
+      return false;
+    }
 
-    if (!nip05Data.names || !nip05Data.names[name]) {
+    const nip05Pubkey = nip05Data.names[name] || nip05Data.names[name.toLowerCase()];
+    if (typeof nip05Pubkey !== 'string') {
       console.error(`NIP-05 data does not contain a matching public key for ${name}`);
       return false;
     }
 
-    const nip05Pubkey = nip05Data.names[name];
-    return nip05Pubkey === pubkey;
+    return nip05Pubkey.toLowerCase() === pubkey.toLowerCase();
 
   } catch (error) {
     console.error(`Error validating NIP-05 address: ${error}`);
