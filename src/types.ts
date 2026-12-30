@@ -70,6 +70,7 @@ export interface WebSocketSession {
   subscriptions: Map<string, NostrFilter[]>;
   pubkeyRateLimiter: RateLimiter;
   reqRateLimiter: RateLimiter;
+  giftWrapRateLimiter: RateLimiter;
   bookmark: string;
   host: string;
   // NIP-42 Authentication
@@ -85,9 +86,10 @@ export class RateLimiter {
   private capacity: number;
   private fillRate: number;
 
-  constructor(rate: number, capacity: number) {
-    this.tokens = capacity;
-    this.lastRefillTime = Date.now();
+  // state is a snapshot() from before hibernation
+  constructor(rate: number, capacity: number, state?: [number, number]) {
+    this.tokens = state ? Math.min(capacity, state[0]) : capacity;
+    this.lastRefillTime = state ? state[1] : Date.now();
     this.capacity = capacity;
     this.fillRate = rate;
   }
@@ -101,11 +103,14 @@ export class RateLimiter {
     return true;
   }
 
+  snapshot(): [number, number] {
+    return [this.tokens, this.lastRefillTime];
+  }
+
   private refill(): void {
     const now = Date.now();
     const elapsedTime = now - this.lastRefillTime;
-    const tokensToAdd = Math.floor(elapsedTime * this.fillRate);
-    this.tokens = Math.min(this.capacity, this.tokens + tokensToAdd);
+    this.tokens = Math.min(this.capacity, this.tokens + elapsedTime * this.fillRate);
     this.lastRefillTime = now;
   }
 }

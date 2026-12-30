@@ -31,21 +31,21 @@ export const relayInfo: RelayInfo = {
   // privacy_policy: "https://example.com/privacy-policy.html",
   // terms_of_service: "https://example.com/terms.html",
 
-  // Relay limitations
+  // Relay limitations (these are enforced; DEFAULT_LIMITS below applies to any you remove)
   limitation: {
-    // max_message_length: 524288, // 512KB
-    // max_subscriptions: 300,
-    // max_limit: 10000,
-    // max_subid_length: 256,
-    // max_event_tags: 2000,
-    // max_content_length: 70000,
-    // min_pow_difficulty: 0,
+    max_message_length: 524288, // 512KB
+    max_subscriptions: 300, // Per connection
+    max_filters: 20, // Per REQ
+    max_limit: 500, // Cannot be raised above 500
+    max_subid_length: 64,
+    max_event_tags: 5000, // Contact lists have one tag per follow
+    max_content_length: 262144,
+    // min_pow_difficulty: 0, // NIP-13 leading zero bits required on event ids
     auth_required: AUTH_REQUIRED,
     payment_required: PAY_TO_RELAY_ENABLED,
     restricted_writes: PAY_TO_RELAY_ENABLED,
-    // created_at_lower_limit: 0,
-    // created_at_upper_limit: 2147483647,
-    // default_limit: 10000
+    // created_at_lower_limit: 94608000, // Reject events older than this many seconds
+    // created_at_upper_limit: 900, // Reject events more than this many seconds in the future
   },
 
   // Event retention policies (uncomment and configure as needed):
@@ -155,8 +155,8 @@ export const allowedTags = new Set<string>([
 // Rate limit thresholds
 export const PUBKEY_RATE_LIMIT = { rate: 10 / 60000, capacity: 10 }; // 10 EVENT messages per min
 export const REQ_RATE_LIMIT = { rate: 50 / 60000, capacity: 50 }; // 50 REQ messages per min
+export const GIFT_WRAP_RATE_LIMIT = { rate: 100 / 60000, capacity: 100 }; // 100 kind 1059 messages per min (a group DM sends one per member)
 export const excludedRateLimitKinds = new Set<number>([
-  1059
   // ... kinds to exclude from EVENT rate limiting Ex: 1, 2, 3
 ]);
 
@@ -180,6 +180,73 @@ export const pruneProtectedKinds = new Set<number>([
 
 // Helper validation functions
 import { NostrEvent } from './types';
+
+// Used for any limit that relayInfo.limitation does not set
+const DEFAULT_LIMITS: Record<string, number> = {
+  max_message_length: 524288,
+  max_subscriptions: 300,
+  max_filters: 20,
+  max_limit: 500,
+  max_event_tags: 5000,
+  max_content_length: 262144,
+  min_pow_difficulty: 0,
+};
+
+export function getLimit(name: string): number {
+  const configured = relayInfo.limitation?.[name];
+  return typeof configured === 'number' ? configured : DEFAULT_LIMITS[name];
+}
+
+// NIP-40
+export function isExpired(event: NostrEvent): boolean {
+  const expiration = event.tags.find(tag => tag[0] === 'expiration')?.[1];
+  return !!expiration && /^\d+$/.test(expiration) && Number(expiration) > 0 &&
+    Number(expiration) <= Math.floor(Date.now() / 1000);
+}
+
+// NIP-13: number of leading zero bits in the event id
+function getPowDifficulty(id: string): number {
+  let bits = 0;
+  for (const char of id) {
+    const nibble = parseInt(char, 16);
+    if (nibble !== 0) return bits + Math.clz32(nibble) - 28;
+    bits += 4;
+  }
+  return bits;
+}
+
+// Returns the rejection message if the event is outside the relay's limits
+export function checkEventLimits(event: NostrEvent): string | null {
+  if (event.tags.length > getLimit('max_event_tags')) {
+    return `invalid: too many tags (max ${getLimit('max_event_tags')})`;
+  }
+  if (event.content.length > getLimit('max_content_length')) {
+    return `invalid: content too long (max ${getLimit('max_content_length')} characters)`;
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const lowerLimit = relayInfo.limitation?.created_at_lower_limit;
+  const upperLimit = relayInfo.limitation?.created_at_upper_limit;
+  if (typeof lowerLimit === 'number' && event.created_at < now - lowerLimit) {
+    return 'invalid: created_at is too far in the past';
+  }
+  if (typeof upperLimit === 'number' && event.created_at > now + upperLimit) {
+    return 'invalid: created_at is too far in the future';
+  }
+
+  if (isExpired(event)) {
+    return 'invalid: event is expired';
+  }
+
+  const minPow = getLimit('min_pow_difficulty');
+  if (minPow > 0) {
+    const target = Number(event.tags.find(tag => tag[0] === 'nonce')?.[2]);
+    if (!(target >= minPow) || getPowDifficulty(event.id) < minPow) {
+      return `pow: ${minPow} bits of committed proof of work required`;
+    }
+  }
+  return null;
+}
 
 export function isPubkeyAllowed(pubkey: string): boolean {
   if (allowedPubkeys.size > 0 && !allowedPubkeys.has(pubkey)) {

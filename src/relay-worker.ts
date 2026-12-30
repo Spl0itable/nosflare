@@ -1,6 +1,6 @@
-import { schnorr } from "@noble/curves/secp256k1.js";
-import { Env, NostrEvent, NostrFilter, QueryResult, NostrMessage, Nip05Response } from './types';
+import { Env, NostrEvent, NostrFilter, QueryResult, Nip05Response } from './types';
 import * as config from './config';
+import { bytesToHex, fetchProfileFromRelays, findZapPayment, isHexPubkey, verifyEventSignature } from './nostr';
 import { RelayWebSocket } from './durable-object';
 
 // Import config values
@@ -26,7 +26,35 @@ const {
 // Query optimization constants
 const GLOBAL_MAX_EVENTS = 500;
 const MAX_QUERY_COMPLEXITY = 1000;
-const CHUNK_SIZE = 500;
+
+// D1 allows 100 bound parameters per statement, so longer lists are bound as one JSON array
+const MAX_INLINE_LIST = 5;
+
+// Relays that zap receipts are looked up on (the pay button asks for receipts there)
+const ZAP_RECEIPT_RELAYS = ['wss://relay.damus.io', 'wss://relay.primal.net'];
+const ZAP_RECEIPT_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+
+// Per-isolate state
+let databaseReady = false;
+const zapCheckTimes = new Map<string, number>();
+const nip05Cache = new Map<string, { valid: boolean; expires: number }>();
+
+// Runs the schema setup at most once per isolate
+async function ensureDatabase(db: D1Database): Promise<void> {
+  if (databaseReady) return;
+  try {
+    // One replica read is enough when the schema is already in place
+    const flags = await db.withSession('first-unconstrained').prepare(
+      "SELECT COUNT(*) AS count FROM system_config WHERE key IN ('cleanup_v1', 'db_initialized') AND value = '1'"
+    ).first<{ count: number }>().catch(() => null);
+    if (flags?.count !== 2) {
+      await initializeDatabase(db);
+    }
+    databaseReady = true;
+  } catch (error) {
+    console.error("DB init error:", error);
+  }
+}
 
 // Database initialization
 async function initializeDatabase(db: D1Database): Promise<void> {
@@ -308,48 +336,6 @@ async function initializeDatabase(db: D1Database): Promise<void> {
   }
 }
 
-// Event verification
-async function verifyEventSignature(event: NostrEvent): Promise<boolean> {
-  try {
-    const signatureBytes = hexToBytes(event.sig);
-    const serializedEventData = serializeEventForSigning(event);
-    const messageHashBuffer = await crypto.subtle.digest(
-      "SHA-256",
-      new TextEncoder().encode(serializedEventData)
-    );
-    const messageHash = new Uint8Array(messageHashBuffer);
-    const publicKeyBytes = hexToBytes(event.pubkey);
-    return schnorr.verify(signatureBytes, messageHash, publicKeyBytes);
-  } catch (error) {
-    console.error("Error verifying event signature:", error);
-    return false;
-  }
-}
-
-function serializeEventForSigning(event: NostrEvent): string {
-  return JSON.stringify([
-    0,
-    event.pubkey,
-    event.created_at,
-    event.kind,
-    event.tags,
-    event.content,
-  ]);
-}
-
-function hexToBytes(hexString: string): Uint8Array {
-  if (hexString.length % 2 !== 0) throw new Error("Invalid hex string");
-  const bytes = new Uint8Array(hexString.length / 2);
-  for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hexString.substr(i * 2, 2), 16);
-  }
-  return bytes;
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes).map(byte => byte.toString(16).padStart(2, '0')).join('');
-}
-
 // Content hashing for anti-spam
 async function hashContent(event: NostrEvent): Promise<string> {
   const contentToHash = enableGlobalDuplicateCheck
@@ -398,85 +384,6 @@ async function savePaidPubkey(pubkey: string, env: Env): Promise<boolean> {
   }
 }
 
-// Fetches kind 0 event from fallback relay
-function fetchEventFromFallbackRelay(pubkey: string): Promise<NostrEvent | null> {
-  return new Promise((resolve, reject) => {
-    const fallbackRelayUrl = 'wss://relay.primal.net';
-    const ws = new WebSocket(fallbackRelayUrl);
-    let hasClosed = false;
-
-    const closeWebSocket = (subscriptionId: string | null) => {
-      if (!hasClosed && ws.readyState === WebSocket.OPEN) {
-        if (subscriptionId) {
-          ws.send(JSON.stringify(["CLOSE", subscriptionId]));
-        }
-        ws.close();
-        hasClosed = true;
-        console.log('WebSocket connection to fallback relay closed');
-      }
-    };
-
-    ws.addEventListener('open', () => {
-      console.log("WebSocket connection to fallback relay opened.");
-      const subscriptionId = Math.random().toString(36).substr(2, 9);
-      const filters = {
-        kinds: [0],
-        authors: [pubkey],
-        limit: 1
-      };
-      const reqMessage = JSON.stringify(["REQ", subscriptionId, filters]);
-      ws.send(reqMessage);
-    });
-
-    ws.addEventListener('message', event => {
-      try {
-        // @ts-ignore - Cloudflare Workers WebSocket event has data property
-        const message = JSON.parse(event.data) as NostrMessage;
-
-        // Handle EVENT message
-        if (message[0] === "EVENT" && message[1]) {
-          const eventData = message[2];
-          if (eventData.kind === 0 && eventData.pubkey === pubkey) {
-            console.log("Received kind 0 event from fallback relay.");
-            closeWebSocket(message[1]);
-            resolve(eventData);
-          }
-        }
-
-        // Handle EOSE message
-        else if (message[0] === "EOSE") {
-          console.log("EOSE received from fallback relay, no kind 0 event found.");
-          closeWebSocket(message[1]);
-          resolve(null);
-        }
-      } catch (error) {
-        console.error(`Error processing fallback relay event for pubkey ${pubkey}: ${error}`);
-        reject(error);
-      }
-    });
-
-    ws.addEventListener('error', (error: Event) => {
-      console.error(`WebSocket error with fallback relay:`, error);
-      ws.close();
-      hasClosed = true;
-      reject(error);
-    });
-
-    ws.addEventListener('close', () => {
-      hasClosed = true;
-      console.log('Fallback relay WebSocket connection closed.');
-    });
-
-    setTimeout(() => {
-      if (!hasClosed) {
-        console.log('Timeout reached. Closing WebSocket connection to fallback relay.');
-        closeWebSocket(null);
-        reject(new Error(`No response from fallback relay for pubkey ${pubkey}`));
-      }
-    }, 5000);
-  });
-}
-
 // Fetch kind 0 event for pubkey
 async function fetchKind0EventForPubkey(pubkey: string, env: Env): Promise<NostrEvent | null> {
   try {
@@ -489,10 +396,7 @@ async function fetchKind0EventForPubkey(pubkey: string, env: Env): Promise<Nostr
 
     // If no event found from local database, use fallback relay
     console.log(`No kind 0 event found locally, trying fallback relay: wss://relay.primal.net`);
-    const fallbackEvent = await fetchEventFromFallbackRelay(pubkey);
-    if (fallbackEvent) {
-      return fallbackEvent;
-    }
+    return await fetchProfileFromRelays(pubkey, ['wss://relay.primal.net']);
   } catch (error) {
     console.error(`Error fetching kind 0 event for pubkey ${pubkey}: ${error}`);
   }
@@ -500,7 +404,43 @@ async function fetchKind0EventForPubkey(pubkey: string, env: Env): Promise<Nostr
   return null;
 }
 
-// NIP-05 validation
+// NIP-05 validation, cached so publishing does not trigger outbound requests every time
+async function hasValidNIP05(pubkey: string, env: Env): Promise<boolean> {
+  const cached = nip05Cache.get(pubkey);
+  if (cached && cached.expires > Date.now()) return cached.valid;
+
+  const valid = await validateNIP05FromKind0(pubkey, env);
+  if (nip05Cache.size >= 1000) nip05Cache.clear();
+  nip05Cache.set(pubkey, { valid, expires: Date.now() + (valid ? 30 : 5) * 60 * 1000 });
+  return valid;
+}
+
+// Rejects IP addresses, ports, paths, credentials and internal names
+function isPublicHostname(domain: string): boolean {
+  return domain.length <= 253 &&
+    /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/.test(domain) &&
+    !/\.(local|localhost|internal|lan|home|arpa)$/.test(domain);
+}
+
+async function readJsonLimited(response: Response, maxBytes: number): Promise<unknown> {
+  if (!response.body) throw new Error('Empty response');
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw new Error('Response too large');
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return JSON.parse(text + decoder.decode());
+}
+
 async function validateNIP05FromKind0(pubkey: string, env: Env): Promise<boolean> {
   try {
     // Fetch kind 0 event for the pubkey
@@ -514,7 +454,7 @@ async function validateNIP05FromKind0(pubkey: string, env: Env): Promise<boolean
     const metadata = JSON.parse(metadataEvent.content);
     const nip05Address = metadata.nip05;
 
-    if (!nip05Address) {
+    if (!nip05Address || typeof nip05Address !== 'string') {
       console.error(`No NIP-05 address found in kind 0 for pubkey: ${pubkey}`);
       return false;
     }
@@ -531,9 +471,11 @@ async function validateNIP05FromKind0(pubkey: string, env: Env): Promise<boolean
 
 async function validateNIP05(nip05Address: string, pubkey: string): Promise<boolean> {
   try {
-    const [name, domain] = nip05Address.split('@');
+    const parts = nip05Address.trim().split('@');
+    const name = parts[0];
+    const domain = (parts[1] || '').toLowerCase();
 
-    if (!domain) {
+    if (parts.length !== 2 || !/^[a-z0-9._-]+$/i.test(name) || !isPublicHostname(domain)) {
       throw new Error(`Invalid NIP-05 address format: ${nip05Address}`);
     }
 
@@ -549,15 +491,16 @@ async function validateNIP05(nip05Address: string, pubkey: string): Promise<bool
     }
 
     // Fetch the NIP-05 data
-    const url = `https://${domain}/.well-known/nostr.json?name=${name}`;
-    const response = await fetch(url);
+    // NIP-05 forbids following redirects
+    const url = `https://${domain}/.well-known/nostr.json?name=${encodeURIComponent(name)}`;
+    const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(3000) });
 
     if (!response.ok) {
       console.error(`Failed to fetch NIP-05 data from ${url}: ${response.statusText}`);
       return false;
     }
 
-    const nip05Data = await response.json() as Nip05Response;
+    const nip05Data = await readJsonLimited(response, 1024 * 1024) as Nip05Response;
 
     if (!nip05Data.names || !nip05Data.names[name]) {
       console.error(`NIP-05 data does not contain a matching public key for ${name}`);
@@ -605,9 +548,14 @@ function calculateQueryComplexity(filter: NostrFilter): number {
 // Event processing
 async function processEvent(event: NostrEvent, sessionId: string, env: Env): Promise<{ success: boolean; message: string; bookmark?: string }> {
   try {
+    // A new profile can change the NIP-05 address
+    if (event.kind === 0) {
+      nip05Cache.delete(event.pubkey);
+    }
+
     // NIP-05 validation if enabled (bypassed for kind 1059)
     if (event.kind !== 1059 && checkValidNip05 && event.kind !== 0) {
-      const isValidNIP05 = await validateNIP05FromKind0(event.pubkey, env);
+      const isValidNIP05 = await hasValidNIP05(event.pubkey, env);
       if (!isValidNIP05) {
         console.error(`Event denied. NIP-05 validation failed for pubkey ${event.pubkey}.`);
         return { success: false, message: "invalid: NIP-05 validation failed" };
@@ -633,6 +581,27 @@ async function processEvent(event: NostrEvent, sessionId: string, env: Env): Pro
   }
 }
 
+// NIP-01 replaceable kinds: one event per (kind, pubkey)
+function isReplaceableKind(kind: number): boolean {
+  return kind === 0 || kind === 3 || (kind >= 10000 && kind < 20000);
+}
+
+// NIP-01 addressable kinds: one event per (kind, pubkey, d-tag)
+function isAddressableKind(kind: number): boolean {
+  return kind >= 30000 && kind < 40000;
+}
+
+// Statements that remove events and everything stored alongside them
+function deleteEventStatements(session: D1DatabaseSession, ids: string[]): D1PreparedStatement[] {
+  const list = JSON.stringify(ids);
+  return [
+    session.prepare("DELETE FROM tags WHERE event_id IN (SELECT value FROM json_each(?))").bind(list),
+    session.prepare("DELETE FROM content_hashes WHERE event_id IN (SELECT value FROM json_each(?))").bind(list),
+    session.prepare("DELETE FROM event_tags_cache_multi WHERE event_id IN (SELECT value FROM json_each(?))").bind(list),
+    session.prepare("DELETE FROM events WHERE id IN (SELECT value FROM json_each(?))").bind(list),
+  ];
+}
+
 // Save event directly to D1 database
 async function saveEventToDatabase(event: NostrEvent, env: Env): Promise<{ success: boolean; message: string; bookmark?: string }> {
   try {
@@ -646,58 +615,49 @@ async function saveEventToDatabase(event: NostrEvent, env: Env): Promise<{ succe
 
     const session = env.RELAY_DATABASE.withSession('first-primary');
 
-    // Check D1 for duplicate event ID
-    const existingEvent = await session.prepare("SELECT id FROM events WHERE id = ? LIMIT 1").bind(event.id).first();
-    if (existingEvent) {
+    const isAddressable = isAddressableKind(event.kind);
+    const isReplaceable = isAddressable || isReplaceableKind(event.kind);
+    const dTag = isAddressable ? (event.tags.find(t => t[0] === 'd')?.[1] || '') : '';
+
+    // Check D1 for a duplicate event ID, and for a NIP-09 deletion request by the same author
+    const checks = [
+      session.prepare("SELECT id FROM events WHERE id = ? LIMIT 1").bind(event.id),
+      session.prepare(
+        "SELECT event_id FROM event_tags_cache_multi WHERE kind = 5 AND tag_type = 'e' AND tag_value = ? AND pubkey = ? LIMIT 1"
+      ).bind(event.id, event.pubkey),
+    ];
+    if (isReplaceable) {
+      checks.push(session.prepare(
+        "SELECT event_id FROM event_tags_cache_multi WHERE kind = 5 AND tag_type = 'a' AND tag_value = ? AND pubkey = ? AND created_at >= ? LIMIT 1"
+      ).bind(`${event.kind}:${event.pubkey}:${dTag}`, event.pubkey, event.created_at));
+    }
+    const [existingEvent, ...deletions] = await session.batch(checks);
+    if (existingEvent.results.length > 0) {
       return { success: false, message: "duplicate: event already exists", bookmark: session.getBookmark() ?? undefined };
     }
-
-    // NIP-16: Replaceable events (kinds 0, 3, 10000-19999)
-    // Only the latest event (by created_at) for a given (kind, pubkey) should be stored
-    const isReplaceable = event.kind === 0 || event.kind === 3 || (event.kind >= 10000 && event.kind < 20000);
-    if (isReplaceable) {
-      const existing = await session.prepare(
-        "SELECT id, created_at FROM events WHERE kind = ? AND pubkey = ? LIMIT 1"
-      ).bind(event.kind, event.pubkey).first();
-
-      if (existing) {
-        if (event.created_at <= (existing.created_at as number)) {
-          return { success: false, message: "duplicate: a newer or equal replaceable event already exists", bookmark: session.getBookmark() ?? undefined };
-        }
-        // Delete the older event and its associated data
-        const oldId = existing.id as string;
-        await session.batch([
-          session.prepare("DELETE FROM tags WHERE event_id = ?").bind(oldId),
-          session.prepare("DELETE FROM content_hashes WHERE event_id = ?").bind(oldId),
-          session.prepare("DELETE FROM event_tags_cache_multi WHERE event_id = ?").bind(oldId),
-          session.prepare("DELETE FROM events WHERE id = ?").bind(oldId),
-        ]);
-        console.log(`Replaced older event ${oldId} with newer event ${event.id} (kind ${event.kind})`);
-      }
+    if (event.kind !== 5 && deletions.some(result => result.results.length > 0)) {
+      return { success: false, message: "blocked: event was deleted by its author", bookmark: session.getBookmark() ?? undefined };
     }
 
-    // NIP-33: Parameterized replaceable events (kinds 30000-39999)
-    // Only the latest event for a given (kind, pubkey, d-tag) should be stored
-    const isParameterizedReplaceable = event.kind >= 30000 && event.kind < 40000;
-    if (isParameterizedReplaceable) {
-      const dTag = event.tags.find(t => t[0] === 'd')?.[1] || '';
-      const existing = await session.prepare(
-        "SELECT id, created_at FROM events WHERE kind = ? AND pubkey = ? AND tag_d = ? LIMIT 1"
-      ).bind(event.kind, event.pubkey, dTag).first();
+    // Replaceable and addressable events: only the latest is kept, and the lowest id wins a tie
+    let replacedIds: string[] = [];
+    if (isReplaceable) {
+      const stored = isAddressable
+        ? await session.prepare(
+          "SELECT id, created_at FROM events WHERE kind = ? AND pubkey = ? AND COALESCE(tag_d, '') = ? ORDER BY created_at DESC, id ASC"
+        ).bind(event.kind, event.pubkey, dTag).all()
+        : await session.prepare(
+          "SELECT id, created_at FROM events WHERE kind = ? AND pubkey = ? ORDER BY created_at DESC, id ASC"
+        ).bind(event.kind, event.pubkey).all();
 
-      if (existing) {
-        if (event.created_at <= (existing.created_at as number)) {
-          return { success: false, message: "duplicate: a newer or equal parameterized replaceable event already exists", bookmark: session.getBookmark() ?? undefined };
+      const latest = stored.results[0];
+      if (latest) {
+        const latestCreatedAt = latest.created_at as number;
+        if (latestCreatedAt > event.created_at || (latestCreatedAt === event.created_at && (latest.id as string) < event.id)) {
+          return { success: false, message: "duplicate: a newer replaceable event already exists", bookmark: session.getBookmark() ?? undefined };
         }
-        // Delete the older event and its associated data
-        const oldId = existing.id as string;
-        await session.batch([
-          session.prepare("DELETE FROM tags WHERE event_id = ?").bind(oldId),
-          session.prepare("DELETE FROM content_hashes WHERE event_id = ?").bind(oldId),
-          session.prepare("DELETE FROM event_tags_cache_multi WHERE event_id = ?").bind(oldId),
-          session.prepare("DELETE FROM events WHERE id = ?").bind(oldId),
-        ]);
-        console.log(`Replaced older parameterized event ${oldId} with newer event ${event.id} (kind ${event.kind}, d=${dTag})`);
+        // Removed below, once the new event is stored
+        replacedIds = stored.results.map(row => row.id as string);
       }
     }
 
@@ -711,7 +671,7 @@ async function saveEventToDatabase(event: NostrEvent, env: Env): Promise<{ succe
         ? await session.prepare("SELECT event_id FROM content_hashes WHERE hash = ? LIMIT 1").bind(contentHash).first()
         : await session.prepare("SELECT event_id FROM content_hashes WHERE hash = ? AND pubkey = ? LIMIT 1").bind(contentHash, event.pubkey).first();
 
-      if (duplicateContent) {
+      if (duplicateContent && !replacedIds.includes(duplicateContent.event_id as string)) {
         return { success: false, message: "duplicate: content already exists", bookmark: session.getBookmark() ?? undefined };
       }
     }
@@ -789,23 +749,31 @@ async function saveEventToDatabase(event: NostrEvent, env: Env): Promise<{ succe
 
     // Consolidate all post-insert writes (tags, caches, content hash) into a single batch
     // to minimize D1 round-trips to the primary
-    const postInsertBatch: ReturnType<typeof session.prepare>[] = [];
+    const postInsertBatch: D1PreparedStatement[] = [];
 
-    // Tag inserts
-    for (const t of tagInserts) {
+    // Remove the events this one replaces
+    if (replacedIds.length > 0) {
+      postInsertBatch.push(...deleteEventStatements(session, replacedIds));
+    }
+
+    // Tag inserts (one statement however many tags there are)
+    if (tagInserts.length > 0) {
       postInsertBatch.push(
-        session.prepare('INSERT INTO tags (event_id, tag_name, tag_value) VALUES (?, ?, ?)').bind(event.id, t.name, t.value)
+        session.prepare(`
+          INSERT INTO tags (event_id, tag_name, tag_value)
+          SELECT ?, json_extract(value, '$.name'), json_extract(value, '$.value') FROM json_each(?)
+        `).bind(event.id, JSON.stringify(tagInserts))
       );
     }
 
     // Multi-value tag cache for p/e/a/t/d/r/L/s/u tags
     const cacheableTags = tagInserts.filter(t => ['p', 'e', 'a', 't', 'd', 'r', 'L', 's', 'u'].includes(t.name));
-    for (const t of cacheableTags) {
+    if (cacheableTags.length > 0) {
       postInsertBatch.push(
         session.prepare(`
           INSERT OR IGNORE INTO event_tags_cache_multi (event_id, pubkey, kind, created_at, tag_type, tag_value)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).bind(event.id, event.pubkey, event.kind, event.created_at, t.name, t.value)
+          SELECT ?, ?, ?, ?, json_extract(value, '$.name'), json_extract(value, '$.value') FROM json_each(?)
+        `).bind(event.id, event.pubkey, event.kind, event.created_at, JSON.stringify(cacheableTags))
       );
     }
 
@@ -820,9 +788,8 @@ async function saveEventToDatabase(event: NostrEvent, env: Env): Promise<{ succe
       );
     }
 
-    // Execute all post-insert writes in chunks of 100 (D1 batch limit)
-    for (let i = 0; i < postInsertBatch.length; i += 100) {
-      await session.batch(postInsertBatch.slice(i, i + 100));
+    if (postInsertBatch.length > 0) {
+      await session.batch(postInsertBatch);
     }
 
     // Cache the event ID in worker cache to prevent duplicates
@@ -845,13 +812,14 @@ async function saveEventToDatabase(event: NostrEvent, env: Env): Promise<{ succe
 // Helper function for kind 5
 async function processDeletionEvent(event: NostrEvent, env: Env): Promise<{ success: boolean; message: string; bookmark?: string }> {
   console.log(`Processing deletion event ${event.id}`);
-  const deletedEventIds = event.tags.filter(tag => tag[0] === "e").map(tag => tag[1]);
+  const deletedEventIds = Array.from(new Set(
+    event.tags.filter(tag => tag[0] === "e" && isHexPubkey(tag[1])).map(tag => tag[1])
+  ));
+  const deletedAddresses = Array.from(new Set(
+    event.tags.filter(tag => tag[0] === "a" && tag[1]).map(tag => tag[1])
+  ));
 
   const session = env.RELAY_DATABASE.withSession('first-primary');
-
-  if (deletedEventIds.length === 0) {
-    return { success: true, message: "No events to delete", bookmark: session.getBookmark() ?? undefined };
-  }
 
   let deletedCount = 0;
   const errors: string[] = [];
@@ -860,10 +828,10 @@ async function processDeletionEvent(event: NostrEvent, env: Env): Promise<{ succ
   // Verify ownership for all events in a single query
   if (deletedEventIds.length > 0) {
     try {
-      const ownerPlaceholders = deletedEventIds.map(() => '?').join(',');
+      // Deleting a deletion request has no effect (NIP-09)
       const ownerResult = await session.prepare(
-        `SELECT id, pubkey FROM events WHERE id IN (${ownerPlaceholders})`
-      ).bind(...deletedEventIds).all();
+        "SELECT id, pubkey FROM events WHERE id IN (SELECT value FROM json_each(?)) AND kind != 5"
+      ).bind(JSON.stringify(deletedEventIds)).all();
 
       const eventOwners = new Map<string, string>();
       for (const row of ownerResult.results) {
@@ -889,23 +857,38 @@ async function processDeletionEvent(event: NostrEvent, env: Env): Promise<{ succ
     }
   }
 
-  // Second pass: batch delete all verified events in one D1 call
+  // NIP-09 "a" tags: every version of the address up to the deletion request's created_at
+  const addressQueries: D1PreparedStatement[] = [];
+  for (const address of deletedAddresses) {
+    const [kindText, pubkey, ...dParts] = address.split(':');
+    const kind = /^\d+$/.test(kindText) ? Number(kindText) : -1;
+    if (pubkey !== event.pubkey) {
+      errors.push(`unauthorized: cannot delete ${address} - wrong pubkey`);
+    } else if (isAddressableKind(kind)) {
+      addressQueries.push(session.prepare(
+        "SELECT id FROM events WHERE kind = ? AND pubkey = ? AND COALESCE(tag_d, '') = ? AND created_at <= ?"
+      ).bind(kind, pubkey, dParts.join(':'), event.created_at));
+    } else if (isReplaceableKind(kind)) {
+      addressQueries.push(session.prepare(
+        "SELECT id FROM events WHERE kind = ? AND pubkey = ? AND created_at <= ?"
+      ).bind(kind, pubkey, event.created_at));
+    }
+  }
+  try {
+    for (let i = 0; i < addressQueries.length; i += 100) {
+      for (const result of await session.batch(addressQueries.slice(i, i + 100))) {
+        idsToDelete.push(...result.results.map((row: any) => row.id as string));
+      }
+    }
+  } catch (error) {
+    console.error('Error looking up addresses to delete:', error);
+    errors.push('error looking up addresses to delete');
+  }
+
+  // Delete all verified events in one D1 call
   if (idsToDelete.length > 0) {
     try {
-      const deleteStatements: ReturnType<typeof session.prepare>[] = [];
-      for (const eventId of idsToDelete) {
-        deleteStatements.push(
-          session.prepare("DELETE FROM tags WHERE event_id = ?").bind(eventId),
-          session.prepare("DELETE FROM content_hashes WHERE event_id = ?").bind(eventId),
-          session.prepare("DELETE FROM event_tags_cache_multi WHERE event_id = ?").bind(eventId),
-          session.prepare("DELETE FROM events WHERE id = ?").bind(eventId),
-        );
-      }
-
-      // Execute in chunks of 100 (D1 batch limit)
-      for (let i = 0; i < deleteStatements.length; i += 100) {
-        await session.batch(deleteStatements.slice(i, i + 100));
-      }
+      await session.batch(deleteEventStatements(session, idsToDelete));
 
       deletedCount = idsToDelete.length;
       console.log(`Batch deleted ${deletedCount} events from D1.`);
@@ -915,8 +898,11 @@ async function processDeletionEvent(event: NostrEvent, env: Env): Promise<{ succ
     }
   }
 
-  // Save the deletion event itself
+  // Save the deletion event itself, which also blocks the deleted events from coming back
   const saveResult = await saveEventToDatabase(event, env);
+  if (!saveResult.success) {
+    return saveResult;
+  }
 
   if (errors.length > 0) {
     return { success: false, message: errors[0], bookmark: saveResult.bookmark ?? (session.getBookmark() ?? undefined) };
@@ -929,441 +915,112 @@ async function processDeletionEvent(event: NostrEvent, env: Env): Promise<{ succ
   };
 }
 
-// Helper function to chunk arrays
-function chunkArray<T>(array: T[], chunkSize: number): T[][] {
-  const chunks: T[][] = [];
-  for (let i = 0; i < array.length; i += chunkSize) {
-    chunks.push(array.slice(i, i + chunkSize));
-  }
-  return chunks;
+// SQL and bound parameters for the inside of an IN (...) clause
+function inList(values: Array<string | number>): string {
+  return values.length <= MAX_INLINE_LIST ? values.map(() => '?').join(',') : 'SELECT value FROM json_each(?)';
+}
+
+function inParams(values: Array<string | number>): Array<string | number> {
+  return values.length <= MAX_INLINE_LIST ? values : [JSON.stringify(values)];
 }
 
 // Only the 7 columns consumed by NostrEvent
 const EVENT_COLS = 'e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig';
-const EVENT_COLS_BARE = 'id, pubkey, created_at, kind, tags, content, sig';
 
-// Build COUNT query for precheck
-function buildCountQuery(filter: NostrFilter): { sql: string; params: any[] } {
-  const params: any[] = [];
-  const conditions: string[] = [];
-
-  // Count and categorize tag filters
-  const directTags: Array<{ name: string; values: string[] }> = []; // Tags with direct columns (p, e, a, t, d, r)
-  const otherTags: Array<{ name: string; values: string[] }> = [];
-
-  for (const [key, values] of Object.entries(filter)) {
-    if (key.startsWith('#') && Array.isArray(values) && values.length > 0) {
-      const tagName = key.substring(1);
-      if (['p', 'e', 'a', 't', 'd', 'r', 'L', 's', 'u'].includes(tagName)) {
-        directTags.push({ name: tagName, values });
-      } else {
-        otherTags.push({ name: tagName, values });
-      }
-    }
-  }
-
-  if (directTags.length > 0 && otherTags.length === 0) {
-    const cacheAlias = directTags.length === 1 ? "m" : "m0";
-
-    if (directTags.length === 1) {
-      const tagFilter = directTags[0];
-      const hasKinds = filter.kinds && filter.kinds.length > 0;
-      const indexHint = hasKinds && filter.kinds!.length <= 10
-        ? " INDEXED BY idx_cache_multi_kind_type_value"
-        : " INDEXED BY idx_cache_multi_type_value_time";
-      let sql = `SELECT COUNT(DISTINCT m.event_id) as count FROM event_tags_cache_multi m${indexHint}
-        WHERE m.tag_type = ? AND m.tag_value IN (${tagFilter.values.map(() => '?').join(',')})`;
-      params.push(tagFilter.name, ...tagFilter.values);
-
-      if (filter.authors && filter.authors.length > 0) {
-        sql += ` AND m.pubkey IN (${filter.authors.map(() => '?').join(',')})`;
-        params.push(...filter.authors);
-      }
-      if (hasKinds) {
-        sql += ` AND m.kind IN (${filter.kinds!.map(() => '?').join(',')})`;
-        params.push(...filter.kinds!);
-      }
-      if (filter.since) {
-        sql += " AND m.created_at >= ?";
-        params.push(filter.since);
-      }
-      if (filter.until) {
-        sql += " AND m.created_at <= ?";
-        params.push(filter.until);
-      }
-      return { sql, params };
-    } else {
-      const hasKindsMulti = filter.kinds && filter.kinds.length > 0;
-      const firstTag = directTags[0];
-      const firstHint = hasKindsMulti && filter.kinds!.length <= 10
-        ? " INDEXED BY idx_cache_multi_kind_type_value"
-        : " INDEXED BY idx_cache_multi_type_value_time";
-      const additionalJoins = directTags.slice(1).map((t, i) => {
-        const alias = `m${i + 1}`;
-        const placeholders = t.values.map(() => '?').join(',');
-        return `INNER JOIN event_tags_cache_multi ${alias} ON m0.event_id = ${alias}.event_id AND ${alias}.tag_type = ? AND ${alias}.tag_value IN (${placeholders})`;
-      }).join('\n        ');
-
-      let sql = `SELECT COUNT(DISTINCT m0.event_id) as count FROM event_tags_cache_multi m0${firstHint}
-        ${additionalJoins}
-        WHERE m0.tag_type = ? AND m0.tag_value IN (${firstTag.values.map(() => '?').join(',')})`;
-
-      // First tag params, then additional tag params
-      params.push(firstTag.name, ...firstTag.values);
-      for (const tagFilter of directTags.slice(1)) {
-        params.push(tagFilter.name, ...tagFilter.values);
-      }
-
-      if (filter.authors && filter.authors.length > 0) {
-        sql += ` AND m0.pubkey IN (${filter.authors.map(() => '?').join(',')})`;
-        params.push(...filter.authors);
-      }
-      if (hasKindsMulti) {
-        sql += ` AND m0.kind IN (${filter.kinds!.map(() => '?').join(',')})`;
-        params.push(...filter.kinds!);
-      }
-      if (filter.since) {
-        sql += " AND m0.created_at >= ?";
-        params.push(filter.since);
-      }
-      if (filter.until) {
-        sql += " AND m0.created_at <= ?";
-        params.push(filter.until);
-      }
-      return { sql, params };
-    }
-  }
-
-  // Has non-cacheable tags
-  if (directTags.length > 0 || otherTags.length > 0) {
-    const allTags = [...directTags, ...otherTags];
-
-    if (allTags.length === 1) {
-      const tagFilter = allTags[0];
-      let sql = `SELECT COUNT(DISTINCT e.id) as count FROM events e
-        INNER JOIN tags t ON e.id = t.event_id
-        WHERE t.tag_name = ? AND t.tag_value IN (${tagFilter.values.map(() => '?').join(',')})`;
-      params.push(tagFilter.name, ...tagFilter.values);
-
-      if (filter.authors && filter.authors.length > 0) {
-        sql += ` AND e.pubkey IN (${filter.authors.map(() => '?').join(',')})`;
-        params.push(...filter.authors);
-      }
-      if (filter.kinds && filter.kinds.length > 0) {
-        sql += ` AND e.kind IN (${filter.kinds.map(() => '?').join(',')})`;
-        params.push(...filter.kinds);
-      }
-      if (filter.since) {
-        sql += " AND e.created_at >= ?";
-        params.push(filter.since);
-      }
-      if (filter.until) {
-        sql += " AND e.created_at <= ?";
-        params.push(filter.until);
-      }
-      return { sql, params };
-    } else {
-      // Multiple tags
-      const tagConditions = allTags.map(t => {
-        const placeholders = t.values.map(() => '?').join(',');
-        return `(t.tag_name = ? AND t.tag_value IN (${placeholders}))`;
-      }).join(' OR ');
-
-      for (const tagFilter of allTags) {
-        params.push(tagFilter.name, ...tagFilter.values);
-      }
-
-      let sql = `SELECT COUNT(DISTINCT e.id) as count FROM events e
-        INNER JOIN tags t ON e.id = t.event_id
-        WHERE ${tagConditions}`;
-
-      if (filter.authors && filter.authors.length > 0) {
-        sql += ` AND e.pubkey IN (${filter.authors.map(() => '?').join(',')})`;
-        params.push(...filter.authors);
-      }
-      if (filter.kinds && filter.kinds.length > 0) {
-        sql += ` AND e.kind IN (${filter.kinds.map(() => '?').join(',')})`;
-        params.push(...filter.kinds);
-      }
-      if (filter.since) {
-        sql += " AND e.created_at >= ?";
-        params.push(filter.since);
-      }
-      if (filter.until) {
-        sql += " AND e.created_at <= ?";
-        params.push(filter.until);
-      }
-
-      sql += ` GROUP BY e.id HAVING COUNT(DISTINCT t.tag_name) = ?`;
-      params.push(allTags.length);
-
-      // Wrap in outer SELECT to count
-      sql = `SELECT COUNT(*) as count FROM (${sql})`;
-      return { sql, params };
-    }
-  }
-
-  // No tag filters
-  let sql = "SELECT COUNT(*) as count FROM events";
-
-  if (filter.ids && filter.ids.length > 0) {
-    conditions.push(`id IN (${filter.ids.map(() => '?').join(',')})`);
-    params.push(...filter.ids);
-  }
-  if (filter.authors && filter.authors.length > 0) {
-    conditions.push(`pubkey IN (${filter.authors.map(() => '?').join(',')})`);
-    params.push(...filter.authors);
-  }
-  if (filter.kinds && filter.kinds.length > 0) {
-    conditions.push(`kind IN (${filter.kinds.map(() => '?').join(',')})`);
-    params.push(...filter.kinds);
-  }
-  if (filter.since) {
-    conditions.push("created_at >= ?");
-    params.push(filter.since);
-  }
-  if (filter.until) {
-    conditions.push("created_at <= ?");
-    params.push(filter.until);
-  }
-
-  if (conditions.length > 0) {
-    sql += " WHERE " + conditions.join(" AND ");
-  }
-
-  return { sql, params };
-}
+// Tags indexed in event_tags_cache_multi
+const CACHED_TAGS = ['p', 'e', 'a', 't', 'd', 'r', 'L', 's', 'u'];
 
 // Query builder
 function buildQuery(filter: NostrFilter): { sql: string; params: any[] } {
+  const tags = Object.entries(filter)
+    .filter(([key, values]) => key.startsWith('#') && Array.isArray(values) && values.length > 0)
+    .map(([key, values]) => ({
+      name: key.substring(1),
+      values: values as string[],
+      cached: CACHED_TAGS.includes(key.substring(1)),
+    }));
+
+  // The tag whose index drives the query. With ids, the primary key is always the better way in.
+  const hasIds = !!filter.ids && filter.ids.length > 0;
+  const mainTag = hasIds ? undefined : (tags.find(tag => tag.cached) ?? tags[0]);
+  const useCache = !!mainTag?.cached;
+  const idColumn = useCache ? 'm.event_id' : 'e.id';
+  const source = useCache ? 'm' : 'e';
+
   const params: any[] = [];
   const conditions: string[] = [];
+  const addCondition = (sql: string, ...values: any[]) => {
+    conditions.push(sql);
+    params.push(...values);
+  };
 
-  // Count and categorize tag filters
-  let tagCount = 0;
-  const directTags: Array<{ name: string; values: string[] }> = []; // Tags with direct columns (p, e, a, t, d, r, L, s, u)
-  const otherTags: Array<{ name: string; values: string[] }> = [];
-
-  for (const [key, values] of Object.entries(filter)) {
-    if (key.startsWith('#') && Array.isArray(values) && values.length > 0) {
-      tagCount += values.length;
-      const tagName = key.substring(1);
-
-      // Check if this tag has a direct column in events table (p, e, a, t, d, r, L, s, u)
-      if (['p', 'e', 'a', 't', 'd', 'r', 'L', 's', 'u'].includes(tagName)) {
-        directTags.push({ name: tagName, values });
-      } else {
-        otherTags.push({ name: tagName, values });
-      }
-    }
+  if (mainTag) {
+    const tagSource = useCache ? 'm.tag_type' : 't.tag_name';
+    const valueSource = useCache ? 'm.tag_value' : 't.tag_value';
+    addCondition(`${tagSource} = ? AND ${valueSource} IN (${inList(mainTag.values)})`, mainTag.name, ...inParams(mainTag.values));
+  }
+  if (filter.ids && filter.ids.length > 0) {
+    addCondition(`${idColumn} IN (${inList(filter.ids)})`, ...inParams(filter.ids));
+  }
+  if (filter.authors && filter.authors.length > 0) {
+    addCondition(`${source}.pubkey IN (${inList(filter.authors)})`, ...inParams(filter.authors));
+  }
+  if (filter.kinds && filter.kinds.length > 0) {
+    addCondition(`${source}.kind IN (${inList(filter.kinds)})`, ...inParams(filter.kinds));
+  }
+  if (typeof filter.since === 'number') {
+    addCondition(`${source}.created_at >= ?`, filter.since);
+  }
+  if (typeof filter.until === 'number') {
+    addCondition(`${source}.created_at <= ?`, filter.until);
+  }
+  // Cursor-based pagination: "<created_at>:<id>" of the last event received
+  if (filter.cursor) {
+    const [timestamp, lastId] = filter.cursor.split(':');
+    addCondition(
+      `(${source}.created_at < ? OR (${source}.created_at = ? AND ${idColumn} > ?))`,
+      Number(timestamp), Number(timestamp), lastId
+    );
+  }
+  for (const tag of tags) {
+    if (tag === mainTag) continue;
+    const table = tag.cached ? 'event_tags_cache_multi' : 'tags';
+    const nameColumn = tag.cached ? 'tag_type' : 'tag_name';
+    addCondition(
+      `EXISTS (SELECT 1 FROM ${table} x WHERE x.event_id = ${idColumn} AND x.${nameColumn} = ? AND x.tag_value IN (${inList(tag.values)}))`,
+      tag.name, ...inParams(tag.values)
+    );
   }
 
-  if (directTags.length > 0 && otherTags.length === 0) {
-    let sql: string;
-    const whereConditions: string[] = [];
-    const cacheAlias = directTags.length === 1 ? "m" : "m0";
+  const where = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
+  params.push(Math.min(filter.limit || GLOBAL_MAX_EVENTS, GLOBAL_MAX_EVENTS));
 
-    if (directTags.length === 1) {
-      const tagFilter = directTags[0];
-      const hasKinds = filter.kinds && filter.kinds.length > 0;
-
-      let indexHint = "";
-      if (hasKinds && filter.kinds!.length <= 10) {
-        indexHint = " INDEXED BY idx_cache_multi_kind_type_value";
-      } else {
-        indexHint = " INDEXED BY idx_cache_multi_type_value_time";
-      }
-
-      sql = `SELECT DISTINCT ${EVENT_COLS} FROM events e
-        INNER JOIN event_tags_cache_multi m${indexHint} ON e.id = m.event_id
-        WHERE m.tag_type = ? AND m.tag_value IN (${tagFilter.values.map(() => '?').join(',')})`;
-      params.push(tagFilter.name, ...tagFilter.values);
-    } else {
-      const hasKindsMulti = filter.kinds && filter.kinds.length > 0;
-      const tagConditions = directTags.map((t, i) => {
-        const alias = `m${i}`;
-        const placeholders = t.values.map(() => '?').join(',');
-        const hint = i === 0
-          ? (hasKindsMulti && filter.kinds!.length <= 10
-            ? " INDEXED BY idx_cache_multi_kind_type_value"
-            : " INDEXED BY idx_cache_multi_type_value_time")
-          : "";
-        return `INNER JOIN event_tags_cache_multi ${alias}${hint} ON e.id = ${alias}.event_id AND ${alias}.tag_type = ? AND ${alias}.tag_value IN (${placeholders})`;
-      }).join('\n        ');
-
-      sql = `SELECT DISTINCT ${EVENT_COLS} FROM events e
-        ${tagConditions}
-        WHERE 1=1`;
-
-      for (const tagFilter of directTags) {
-        params.push(tagFilter.name, ...tagFilter.values);
-      }
-    }
-
-    if (filter.ids && filter.ids.length > 0) {
-      whereConditions.push(`e.id IN (${filter.ids.map(() => '?').join(',')})`);
-      params.push(...filter.ids);
-    }
-
-    if (filter.authors && filter.authors.length > 0) {
-      whereConditions.push(`e.pubkey IN (${filter.authors.map(() => '?').join(',')})`);
-      params.push(...filter.authors);
-    }
-
-    if (filter.kinds && filter.kinds.length > 0) {
-      whereConditions.push(`${cacheAlias}.kind IN (${filter.kinds.map(() => '?').join(',')})`);
-      params.push(...filter.kinds);
-    }
-
-    if (filter.since) {
-      whereConditions.push(`${cacheAlias}.created_at >= ?`);
-      params.push(filter.since);
-    }
-
-    if (filter.until) {
-      whereConditions.push(`${cacheAlias}.created_at <= ?`);
-      params.push(filter.until);
-    }
-
-    if (filter.cursor) {
-      const [timestamp, lastId] = filter.cursor.split(':');
-      whereConditions.push(`(${cacheAlias}.created_at < ? OR (${cacheAlias}.created_at = ? AND e.id > ?))`);
-      params.push(parseInt(timestamp), parseInt(timestamp), lastId);
-    }
-
-    if (whereConditions.length > 0) {
-      sql += " AND " + whereConditions.join(" AND ");
-    }
-
-    sql += ` ORDER BY ${cacheAlias}.created_at DESC LIMIT ?`;
-    params.push(Math.min(filter.limit || 500, 500));
-
-    return { sql, params };
+  if (useCache) {
+    // Pick the matching ids from the index first, so only those events are read
+    const tagIndex = filter.kinds && filter.kinds.length > 0 && filter.kinds.length <= 10
+      ? 'idx_cache_multi_kind_type_value'
+      : 'idx_cache_multi_type_value_time';
+    return {
+      sql: `SELECT ${EVENT_COLS} FROM (
+          SELECT DISTINCT m.event_id, m.created_at FROM event_tags_cache_multi m INDEXED BY ${tagIndex}${where}
+          ORDER BY m.created_at DESC, m.event_id ASC LIMIT ?
+        ) matched
+        INNER JOIN events e ON e.id = matched.event_id
+        ORDER BY e.created_at DESC, e.id ASC`,
+      params
+    };
   }
 
-  // Has any non-cacheable tags
-  if (tagCount > 0) {
-    const allTags = [...directTags, ...otherTags];
-
-    // Single tag filter
-    if (allTags.length === 1) {
-      const tagFilter = allTags[0];
-      let sql = `SELECT ${EVENT_COLS} FROM events e
-        INNER JOIN tags t ON e.id = t.event_id
-        WHERE t.tag_name = ? AND t.tag_value IN (${tagFilter.values.map(() => '?').join(',')})`;
-
-      params.push(tagFilter.name, ...tagFilter.values);
-
-      const whereConditions: string[] = [];
-
-      if (filter.ids && filter.ids.length > 0) {
-        whereConditions.push(`e.id IN (${filter.ids.map(() => '?').join(',')})`);
-        params.push(...filter.ids);
-      }
-
-      if (filter.authors && filter.authors.length > 0) {
-        whereConditions.push(`e.pubkey IN (${filter.authors.map(() => '?').join(',')})`);
-        params.push(...filter.authors);
-      }
-
-      if (filter.kinds && filter.kinds.length > 0) {
-        whereConditions.push(`e.kind IN (${filter.kinds.map(() => '?').join(',')})`);
-        params.push(...filter.kinds);
-      }
-
-      if (filter.since) {
-        whereConditions.push("e.created_at >= ?");
-        params.push(filter.since);
-      }
-
-      if (filter.until) {
-        whereConditions.push("e.created_at <= ?");
-        params.push(filter.until);
-      }
-
-      // Cursor-based pagination support
-      if (filter.cursor) {
-        const [timestamp, lastId] = filter.cursor.split(':');
-        whereConditions.push("(e.created_at < ? OR (e.created_at = ? AND e.id > ?))");
-        params.push(parseInt(timestamp), parseInt(timestamp), lastId);
-      }
-
-      if (whereConditions.length > 0) {
-        sql += " AND " + whereConditions.join(" AND ");
-      }
-
-      sql += " ORDER BY e.created_at DESC";
-      sql += " LIMIT ?";
-      params.push(Math.min(filter.limit || 500, 500));
-
-      return { sql, params };
-    }
-
-    // Multiple tags
-    const tagConditions = allTags.map(t => {
-      const placeholders = t.values.map(() => '?').join(',');
-      return `(t.tag_name = ? AND t.tag_value IN (${placeholders}))`;
-    }).join(' OR ');
-
-    // Add all parameters
-    for (const tagFilter of allTags) {
-      params.push(tagFilter.name, ...tagFilter.values);
-    }
-
-    let sql = `SELECT ${EVENT_COLS} FROM events e
-      INNER JOIN tags t ON e.id = t.event_id
-      WHERE ${tagConditions}`;
-
-    const whereConditions: string[] = [];
-
-    if (filter.ids && filter.ids.length > 0) {
-      whereConditions.push(`e.id IN (${filter.ids.map(() => '?').join(',')})`);
-      params.push(...filter.ids);
-    }
-
-    if (filter.authors && filter.authors.length > 0) {
-      whereConditions.push(`e.pubkey IN (${filter.authors.map(() => '?').join(',')})`);
-      params.push(...filter.authors);
-    }
-
-    if (filter.kinds && filter.kinds.length > 0) {
-      whereConditions.push(`e.kind IN (${filter.kinds.map(() => '?').join(',')})`);
-      params.push(...filter.kinds);
-    }
-
-    if (filter.since) {
-      whereConditions.push("e.created_at >= ?");
-      params.push(filter.since);
-    }
-
-    if (filter.until) {
-      whereConditions.push("e.created_at <= ?");
-      params.push(filter.until);
-    }
-
-    // Cursor-based pagination support
-    if (filter.cursor) {
-      const [timestamp, lastId] = filter.cursor.split(':');
-      whereConditions.push("(e.created_at < ? OR (e.created_at = ? AND e.id > ?))");
-      params.push(parseInt(timestamp), parseInt(timestamp), lastId);
-    }
-
-    if (whereConditions.length > 0) {
-      sql += " AND " + whereConditions.join(" AND ");
-    }
-
-    sql += " GROUP BY e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig";
-    sql += ` HAVING COUNT(DISTINCT t.tag_name) = ?`;
-    params.push(allTags.length);
-
-    sql += " ORDER BY e.created_at DESC";
-    sql += " LIMIT ?";
-    params.push(Math.min(filter.limit || 500, 500));
-
-    return { sql, params };
+  if (mainTag) {
+    return {
+      sql: `SELECT DISTINCT ${EVENT_COLS} FROM tags t
+        INNER JOIN events e ON e.id = t.event_id${where}
+        ORDER BY e.created_at DESC, e.id ASC LIMIT ?`,
+      params
+    };
   }
 
-  // No tag filters - standard query with index hints
+  // No tag to start from - standard query with index hints
   let indexHint = "";
 
   const hasAuthors = filter.authors && filter.authors.length > 0;
@@ -1372,8 +1029,10 @@ function buildQuery(filter: NostrFilter): { sql: string; params: any[] } {
   const authorCount = filter.authors?.length || 0;
   const kindCount = filter.kinds?.length || 0;
 
-  // Choose optimal index based on query pattern
-  if (hasAuthors && hasKinds && authorCount <= 10 && kindCount <= 10) {
+  // Choose optimal index based on query pattern (ids use the primary key)
+  if (hasIds) {
+    indexHint = "";
+  } else if (hasAuthors && hasKinds && authorCount <= 10 && kindCount <= 10) {
     if (authorCount <= kindCount) {
       indexHint = " INDEXED BY idx_events_pubkey_kind_created_at";
     } else {
@@ -1389,195 +1048,10 @@ function buildQuery(filter: NostrFilter): { sql: string; params: any[] } {
     indexHint = " INDEXED BY idx_events_created_at";
   }
 
-  let sql = `SELECT ${EVENT_COLS_BARE} FROM events${indexHint}`;
-
-  if (filter.ids && filter.ids.length > 0) {
-    conditions.push(`id IN (${filter.ids.map(() => '?').join(',')})`);
-    params.push(...filter.ids);
-  }
-
-  if (filter.authors && filter.authors.length > 0) {
-    conditions.push(`pubkey IN (${filter.authors.map(() => '?').join(',')})`);
-    params.push(...filter.authors);
-  }
-
-  if (filter.kinds && filter.kinds.length > 0) {
-    conditions.push(`kind IN (${filter.kinds.map(() => '?').join(',')})`);
-    params.push(...filter.kinds);
-  }
-
-  if (filter.since) {
-    conditions.push("created_at >= ?");
-    params.push(filter.since);
-  }
-
-  if (filter.until) {
-    conditions.push("created_at <= ?");
-    params.push(filter.until);
-  }
-
-  // Cursor-based pagination support
-  if (filter.cursor) {
-    const [timestamp, lastId] = filter.cursor.split(':');
-    conditions.push("(created_at < ? OR (created_at = ? AND id > ?))");
-    params.push(parseInt(timestamp), parseInt(timestamp), lastId);
-  }
-
-  if (conditions.length > 0) {
-    sql += " WHERE " + conditions.join(" AND ");
-  }
-
-  sql += " ORDER BY created_at DESC";
-  sql += " LIMIT ?";
-  params.push(Math.min(filter.limit || 500, 500));
-
-  return { sql, params };
-}
-
-// Helper function to handle chunked queries
-async function queryDatabaseChunked(filter: NostrFilter, bookmark: string, env: Env): Promise<{ events: NostrEvent[] }> {
-  const session = env.RELAY_DATABASE.withSession(bookmark);
-  const allRows = new Map<string, any>(); // Collect rows first, dedupe by ID
-
-  // Create a base filter with everything except the large arrays
-  const baseFilter: NostrFilter = { ...filter };
-  const needsChunking = {
-    ids: false,
-    authors: false,
-    kinds: false,
-    tags: {} as Record<string, boolean>
+  return {
+    sql: `SELECT ${EVENT_COLS} FROM events e${indexHint}${where} ORDER BY e.created_at DESC, e.id ASC LIMIT ?`,
+    params
   };
-
-  // Identify what needs chunking and remove from base filter
-  if (filter.ids && filter.ids.length > CHUNK_SIZE) {
-    needsChunking.ids = true;
-    delete baseFilter.ids;
-  }
-
-  if (filter.authors && filter.authors.length > CHUNK_SIZE) {
-    needsChunking.authors = true;
-    delete baseFilter.authors;
-  }
-
-  if (filter.kinds && filter.kinds.length > CHUNK_SIZE) {
-    needsChunking.kinds = true;
-    delete baseFilter.kinds;
-  }
-
-  // Check tag filters
-  for (const [key, values] of Object.entries(filter)) {
-    if (key.startsWith('#') && Array.isArray(values) && values.length > CHUNK_SIZE) {
-      needsChunking.tags[key] = true;
-      delete baseFilter[key];
-    }
-  }
-
-  // Helper function to process string array chunks
-  const processStringChunks = async (filterType: 'ids' | 'authors' | string, values: string[]) => {
-    const chunks = chunkArray(values, CHUNK_SIZE);
-
-    for (const chunk of chunks) {
-      const chunkFilter = { ...baseFilter };
-
-      if (filterType === 'ids') {
-        chunkFilter.ids = chunk;
-      } else if (filterType === 'authors') {
-        chunkFilter.authors = chunk;
-      } else if (filterType.startsWith('#')) {
-        chunkFilter[filterType] = chunk;
-      }
-
-      const query = buildQuery(chunkFilter);
-
-      try {
-        const result = await session.prepare(query.sql)
-          .bind(...query.params)
-          .all();
-
-        for (const row of result.results) {
-          allRows.set(row.id as string, row);
-        }
-      } catch (error) {
-        console.error(`Error in chunk query: ${error}`);
-      }
-    }
-  };
-
-  // Helper function to process number array chunks
-  const processNumberChunks = async (filterType: 'kinds', values: number[]) => {
-    const chunks = chunkArray(values, CHUNK_SIZE);
-
-    for (const chunk of chunks) {
-      const chunkFilter = { ...baseFilter };
-      chunkFilter.kinds = chunk;
-
-      const query = buildQuery(chunkFilter);
-
-      try {
-        const result = await session.prepare(query.sql)
-          .bind(...query.params)
-          .all();
-
-        for (const row of result.results) {
-          allRows.set(row.id as string, row);
-        }
-      } catch (error) {
-        console.error(`Error in chunk query: ${error}`);
-      }
-    }
-  };
-
-  // Process each filter type that needs chunking
-  if (needsChunking.ids && filter.ids) {
-    await processStringChunks('ids', filter.ids);
-  }
-
-  if (needsChunking.authors && filter.authors) {
-    await processStringChunks('authors', filter.authors);
-  }
-
-  if (needsChunking.kinds && filter.kinds) {
-    await processNumberChunks('kinds', filter.kinds);
-  }
-
-  // Process tag filters
-  for (const [tagKey, _] of Object.entries(needsChunking.tags)) {
-    const tagValues = filter[tagKey];
-    if (Array.isArray(tagValues) && tagValues.every((v: any) => typeof v === 'string')) {
-      await processStringChunks(tagKey, tagValues as string[]);
-    }
-  }
-
-  // If nothing needed chunking, just run the query as-is
-  if (!needsChunking.ids && !needsChunking.authors && !needsChunking.kinds && Object.keys(needsChunking.tags).length === 0) {
-    const query = buildQuery(filter);
-
-    try {
-      const result = await session.prepare(query.sql)
-        .bind(...query.params)
-        .all();
-
-      for (const row of result.results) {
-        allRows.set(row.id as string, row);
-      }
-    } catch (error) {
-      console.error(`Error in query: ${error}`);
-    }
-  }
-
-  // Build events from collected rows
-  const events = Array.from(allRows.values()).map(row => ({
-    id: row.id as string,
-    pubkey: row.pubkey as string,
-    created_at: row.created_at as number,
-    kind: row.kind as number,
-    tags: JSON.parse(row.tags as string),
-    content: row.content as string,
-    sig: row.sig as string
-  }));
-  console.log(`Found ${events.length} events (chunked)`);
-
-  return { events };
 }
 
 // Query handling
@@ -1587,11 +1061,14 @@ async function queryEvents(filters: NostrFilter[], bookmark: string, env: Env): 
     const session = env.RELAY_DATABASE.withSession(bookmark);
     const eventSet = new Map<string, NostrEvent>();
 
-    // Separate filters into chunked vs batchable
-    const chunkedFilters: NostrFilter[] = [];
-    const batchableFilters: NostrFilter[] = [];
+    const validFilters: NostrFilter[] = [];
 
     for (const filter of filters) {
+      // An inverted time range matches nothing
+      if (typeof filter.since === 'number' && typeof filter.until === 'number' && filter.since > filter.until) {
+        continue;
+      }
+
       // Check query complexity
       const complexity = calculateQueryComplexity(filter);
       if (complexity > MAX_QUERY_COMPLEXITY) {
@@ -1599,119 +1076,33 @@ async function queryEvents(filters: NostrFilter[], bookmark: string, env: Env): 
         continue;
       }
 
-      // Check if any array in the filter exceeds chunk size
-      const needsChunking = (
-        (filter.ids && filter.ids.length > CHUNK_SIZE) ||
-        (filter.authors && filter.authors.length > CHUNK_SIZE) ||
-        (filter.kinds && filter.kinds.length > CHUNK_SIZE) ||
-        Object.entries(filter).some(([key, values]) =>
-          key.startsWith('#') && Array.isArray(values) && values.length > CHUNK_SIZE
-        )
-      );
-
-      if (needsChunking) {
-        chunkedFilters.push(filter);
-      } else {
-        batchableFilters.push(filter);
-      }
+      validFilters.push(filter);
     }
 
-    // Execute chunked filters sequentially
-    let totalEventsRead = 0;
-    for (const filter of chunkedFilters) {
-      if (totalEventsRead >= GLOBAL_MAX_EVENTS) {
-        console.warn(`Global event limit reached (${GLOBAL_MAX_EVENTS}), stopping query`);
-        break;
-      }
+    // Execute all filters in one round-trip using the D1 batch API
+    if (validFilters.length > 0) {
+      const results = await session.batch(validFilters.map(filter => {
+        const query = buildQuery(filter);
+        return session.prepare(query.sql).bind(...query.params);
+      }));
 
-      console.log(`Filter has arrays >${CHUNK_SIZE} items, using chunked query...`);
-      const chunkedResult = await queryDatabaseChunked(filter, bookmark, env);
-      for (const event of chunkedResult.events) {
-        if (totalEventsRead >= GLOBAL_MAX_EVENTS) break;
-        eventSet.set(event.id, event);
-        totalEventsRead++;
-      }
-    }
+      console.log({
+        servedByRegion: results[0].meta?.served_by_region ?? "",
+        servedByPrimary: results[0].meta?.served_by_primary ?? false,
+        batchSize: results.length
+      });
 
-    // Execute batchable filters in parallel using D1 batch API
-    if (batchableFilters.length > 0 && totalEventsRead < GLOBAL_MAX_EVENTS) {
-      // Precheck expensive tag queries with COUNT
-      const validFilters: NostrFilter[] = [];
-      for (const filter of batchableFilters) {
-        // Only precheck if filter has tag filters
-        const hasTagFilters = Object.keys(filter).some(key => key.startsWith('#'));
-
-        if (hasTagFilters) {
-          const countQuery = buildCountQuery(filter);
-          const countResult = await session.prepare(countQuery.sql).bind(...countQuery.params).first() as { count: number } | null;
-          const estimatedRows = (countResult?.count as number) || 0;
-
-          if (estimatedRows > 10000) {
-            console.warn(`Query precheck: estimated ${estimatedRows} rows, skipping filter to prevent timeout`);
-            continue;
-          } else {
-            console.log(`Query precheck: estimated ${estimatedRows} rows, proceeding`);
-          }
-        }
-
-        validFilters.push(filter);
-      }
-
-      if (validFilters.length === 0) {
-        console.warn('All filters were too expensive after COUNT precheck');
-      } else {
-        const queries = validFilters.map(filter => {
-          const query = buildQuery(filter);
-          return session.prepare(query.sql).bind(...query.params);
+      const rows = results.flatMap(result => result.results as any[]).slice(0, GLOBAL_MAX_EVENTS);
+      for (const row of rows) {
+        eventSet.set(row.id, {
+          id: row.id,
+          pubkey: row.pubkey,
+          created_at: row.created_at,
+          kind: row.kind,
+          tags: JSON.parse(row.tags),
+          content: row.content,
+          sig: row.sig
         });
-
-        try {
-          const results = await session.batch(queries);
-
-          // Collect all rows first
-          const allRows: any[] = [];
-
-          // Process all batch results
-          for (let i = 0; i < results.length; i++) {
-            const result = results[i];
-
-            // Log query metadata for first result
-            if (i === 0 && result.meta) {
-              console.log({
-                servedByRegion: result.meta.served_by_region ?? "",
-                servedByPrimary: result.meta.served_by_primary ?? false,
-                batchSize: results.length
-              });
-            }
-
-            if (result.success && result.results) {
-              for (const row of result.results as any[]) {
-                if (totalEventsRead >= GLOBAL_MAX_EVENTS) break;
-                allRows.push(row);
-                totalEventsRead++;
-              }
-            } else if (!result.success) {
-              console.error(`Batch query ${i} failed:`, result.error);
-            }
-          }
-
-          // Build events from collected rows
-          for (const row of allRows) {
-            const event: NostrEvent = {
-              id: row.id as string,
-              pubkey: row.pubkey as string,
-              created_at: row.created_at as number,
-              kind: row.kind as number,
-              tags: JSON.parse(row.tags as string),
-              content: row.content as string,
-              sig: row.sig as string
-            };
-            eventSet.set(event.id, event);
-          }
-        } catch (error: any) {
-          console.error(`Batch query execution error: ${error.message}`);
-          throw error;
-        }
       }
     }
 
@@ -2058,7 +1449,7 @@ function serveLandingPage(): Response {
         window.addEventListener('payment-success', async (event) => {
             console.log('Payment success event received');
             setTimeout(() => {
-                showRelayAccess();
+                checkPaymentStatus();
             }, 500);
         });
 
@@ -2071,8 +1462,14 @@ function serveLandingPage(): Response {
                     
                     document.getElementById('payButton').addEventListener('click', () => {
                         if (!paymentCheckInterval) {
+                            let checks = 0;
                             paymentCheckInterval = setInterval(async () => {
-                                await checkPaymentStatus();
+                                const paid = await checkPaymentStatus();
+                                // Have the relay look for the zap receipt again, in case it arrived late
+                                if (!paid && window.nostr && ++checks % 10 === 0) {
+                                    const pubkey = await window.nostr.getPublicKey();
+                                    fetch('/?notify-zap&npub=' + pubkey, { method: 'POST' }).catch(() => {});
+                                }
                             }, 3000);
                         }
                     });
@@ -2126,7 +1523,8 @@ function handleNIP05Request(url: URL): Response {
     });
   }
 
-  const pubkey = nip05Users[name.toLowerCase()];
+  const username = Object.keys(nip05Users).find(user => user.toLowerCase() === name.toLowerCase());
+  const pubkey = username && nip05Users[username];
   if (!pubkey) {
     return new Response(JSON.stringify({ error: "User not found" }), {
       status: 404,
@@ -2150,10 +1548,10 @@ function handleNIP05Request(url: URL): Response {
 
 async function handleCheckPayment(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
-  const pubkey = url.searchParams.get('pubkey');
+  const pubkey = (url.searchParams.get('pubkey') || '').toLowerCase();
 
-  if (!pubkey) {
-    return new Response(JSON.stringify({ error: 'Missing pubkey' }), {
+  if (!isHexPubkey(pubkey)) {
+    return new Response(JSON.stringify({ error: 'Missing or invalid pubkey' }), {
       status: 400,
       headers: { 'Content-Type': 'application/json' }
     });
@@ -2177,6 +1575,7 @@ async function handleCheckPayment(request: Request, env: Env): Promise<Response>
   });
 }
 
+// Anyone can call this, so it only prompts the relay to look for the zap receipt itself
 async function handlePaymentNotification(request: Request, env: Env): Promise<Response> {
   if (request.method !== 'POST') {
     return new Response('Method not allowed', { status: 405 });
@@ -2184,10 +1583,10 @@ async function handlePaymentNotification(request: Request, env: Env): Promise<Re
 
   try {
     const url = new URL(request.url);
-    const pubkey = url.searchParams.get('npub');
+    const pubkey = (url.searchParams.get('npub') || '').toLowerCase();
 
-    if (!pubkey) {
-      return new Response(JSON.stringify({ error: 'Missing pubkey' }), {
+    if (!isHexPubkey(pubkey)) {
+      return new Response(JSON.stringify({ error: 'Missing or invalid pubkey' }), {
         status: 400,
         headers: {
           'Content-Type': 'application/json',
@@ -2196,13 +1595,38 @@ async function handlePaymentNotification(request: Request, env: Env): Promise<Re
       });
     }
 
-    const success = await savePaidPubkey(pubkey, env);
+    await ensureDatabase(env.RELAY_DATABASE);
+    let success = await hasPaidForRelay(pubkey, env) === true;
+
+    if (!success) {
+      if (Date.now() - (zapCheckTimes.get(pubkey) || 0) < 10000) {
+        return new Response(JSON.stringify({ success: false, message: 'Payment check already in progress' }), {
+          status: 429,
+          headers: {
+            'Content-Type': 'application/json',
+            'Access-Control-Allow-Origin': '*'
+          }
+        });
+      }
+      if (zapCheckTimes.size >= 1000) zapCheckTimes.clear();
+      zapCheckTimes.set(pubkey, Date.now());
+
+      // A receipt only ever grants access to the key that paid, so reusing one is harmless
+      success = await findZapPayment({
+        npub: relayNpub,
+        payer: pubkey,
+        amountSats: RELAY_ACCESS_PRICE_SATS,
+        relays: ZAP_RECEIPT_RELAYS,
+        maxAgeSeconds: ZAP_RECEIPT_MAX_AGE_SECONDS,
+        onInvoice: () => savePaidPubkey(pubkey, env)
+      });
+    }
 
     return new Response(JSON.stringify({
       success,
-      message: success ? 'Payment recorded successfully' : 'Failed to save payment'
+      message: success ? 'Payment recorded successfully' : 'No matching zap receipt found'
     }), {
-      status: success ? 200 : 500,
+      status: success ? 200 : 402,
       headers: {
         'Content-Type': 'application/json',
         'Access-Control-Allow-Origin': '*'
@@ -2403,6 +1827,28 @@ async function getDatabaseSizeBytes(session: D1DatabaseSession): Promise<number>
   }
 }
 
+// NIP-40: delete events whose expiration has passed
+async function deleteExpiredEvents(session: D1DatabaseSession): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+  let deleted = 0;
+
+  // At most 100,000 events per maintenance run
+  for (let i = 0; i < 100; i++) {
+    const expired = await session.prepare(`
+      SELECT DISTINCT event_id FROM tags
+      WHERE tag_name = 'expiration' AND tag_value NOT GLOB '*[^0-9]*'
+        AND CAST(tag_value AS INTEGER) > 0 AND CAST(tag_value AS INTEGER) <= ?
+      LIMIT 1000
+    `).bind(now).all();
+    if (expired.results.length === 0) break;
+
+    await session.batch(deleteEventStatements(session, expired.results.map(row => row.event_id as string)));
+    deleted += expired.results.length;
+  }
+
+  console.log(`Deleted ${deleted} expired events`);
+}
+
 // Prune old events to reduce database size
 // Returns the number of events deleted
 async function pruneOldEvents(session: D1DatabaseSession, targetSizeBytes: number): Promise<{ eventsDeleted: number; finalSizeBytes: number }> {
@@ -2433,15 +1879,11 @@ async function pruneOldEvents(session: D1DatabaseSession, targetSizeBytes: numbe
     }
 
     const eventIds = oldestEvents.results.map((row: any) => row.id as string);
-    const placeholders = eventIds.map(() => '?').join(',');
 
     // Batch all deletes into a single D1 round-trip
-    const pruneResults = await session.batch([
-      session.prepare(`DELETE FROM event_tags_cache_multi WHERE event_id IN (${placeholders})`).bind(...eventIds),
-      session.prepare(`DELETE FROM events WHERE id IN (${placeholders})`).bind(...eventIds),
-    ]);
+    await session.batch(deleteEventStatements(session, eventIds));
 
-    const deletedCount = pruneResults[1]?.meta?.changes || eventIds.length;
+    const deletedCount = eventIds.length;
     totalEventsDeleted += deletedCount;
 
     console.log(`Pruned ${deletedCount} events (total: ${totalEventsDeleted})`);
@@ -2462,7 +1904,6 @@ async function pruneOldEvents(session: D1DatabaseSession, targetSizeBytes: numbe
 
 // Export functions for use by Durable Object
 export {
-  verifyEventSignature,
   hasPaidForRelay,
   processEvent,
   queryEvents,
@@ -2487,6 +1928,9 @@ export default {
       // Main endpoints
       if (url.pathname === "/") {
         if (request.headers.get("Upgrade") === "websocket") {
+          // Nostr clients may connect before anyone has opened the landing page
+          await ensureDatabase(env.RELAY_DATABASE);
+
           // Get Cloudflare location info
           const cf = (request as any).cf;
 
@@ -2506,10 +1950,7 @@ export default {
           return handleRelayInfoRequest(request);
         } else {
           // Initialize database in background
-          ctx.waitUntil(
-            initializeDatabase(env.RELAY_DATABASE)
-              .catch(e => console.error("DB init error:", e))
-          );
+          ctx.waitUntil(ensureDatabase(env.RELAY_DATABASE));
           return serveLandingPage();
         }
       } else if (url.pathname === "/.well-known/nostr.json") {
@@ -2531,6 +1972,8 @@ export default {
 
     try {
       const session = env.RELAY_DATABASE.withSession('first-primary');
+
+      await deleteExpiredEvents(session);
 
       // Check database size and prune if necessary (D1 has a 10GB limit)
       if (DB_PRUNING_ENABLED) {

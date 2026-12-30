@@ -2,6 +2,7 @@ import { NostrEvent, NostrFilter, RateLimiter, WebSocketSession, Env, DOBroadcas
 import {
   PUBKEY_RATE_LIMIT,
   REQ_RATE_LIMIT,
+  GIFT_WRAP_RATE_LIMIT,
   PAY_TO_RELAY_ENABLED,
   AUTH_REQUIRED,
   AUTH_TIMEOUT_MS,
@@ -9,9 +10,18 @@ import {
   isEventKindAllowed,
   containsBlockedContent,
   isTagAllowed,
-  excludedRateLimitKinds
+  excludedRateLimitKinds,
+  blockedPubkeys,
+  getLimit,
+  isExpired,
+  checkEventLimits
 } from './config';
-import { verifyEventSignature, hasPaidForRelay, processEvent, queryEvents } from './relay-worker';
+import { isHexPubkey, isWellFormedEvent, verifyEventSignature } from './nostr';
+import { hasPaidForRelay, processEvent, queryEvents } from './relay-worker';
+
+// Direct messages: only delivered to their sender and recipients (NIP-04, NIP-59)
+const PRIVATE_KINDS = [4, 1059];
+const MAX_TAG_FILTERS = 10;
 
 // Session attachment data structure (minimal - auth state stored in session)
 interface SessionAttachment {
@@ -23,10 +33,13 @@ interface SessionAttachment {
   // NIP-42: Persist auth state across hibernation
   authenticatedPubkeys?: string[];
   challenge?: string;
+  // Rate limiter state, so hibernation does not refill it
+  rateLimits?: Record<'event' | 'req' | 'giftWrap', [number, number]>;
 }
 
 // Cache entry interface with access tracking
 interface CacheEntry {
+  filters: NostrFilter[];
   result: QueryResult;
   timestamp: number;
   accessCount: number;
@@ -53,19 +66,12 @@ export class RelayWebSocket implements DurableObject {
   private readonly QUERY_CACHE_TTL = 60000;
   private readonly MAX_CACHE_SIZE = 100;
 
-  // Query cache index for efficient invalidation (kind:X, author:Y, etc.)
-  private queryCacheIndex: Map<string, Set<string>> = new Map();
-
   // Active queries for deduplication (prevent duplicate work)
   private activeQueries: Map<string, Promise<QueryResult>> = new Map();
 
   // Payment status cache
   private paymentCache: Map<string, PaymentCacheEntry> = new Map();
   private readonly PAYMENT_CACHE_TTL = 60000;
-
-  // Alarm and cleanup configuration
-  private readonly IDLE_TIMEOUT = 5 * 60 * 1000; // 5 minutes
-  private lastActivityTime: number = Date.now();
 
   // Define allowed endpoints
   private static readonly ALLOWED_ENDPOINTS = [
@@ -75,12 +81,12 @@ export class RelayWebSocket implements DurableObject {
     'relay-EEUR-primary',  // Eastern Europe
     'relay-APAC-primary',  // Asia-Pacific
     'relay-OC-primary',    // Oceania
-    'relay-SAM-primary',   // South America (redirects to enam)
-    'relay-AFR-primary',   // Africa (redirects to weur)
-    'relay-ME-primary'     // Middle East (redirects to eeur)
+    'relay-SAM-primary',   // South America
+    'relay-AFR-primary',   // Africa
+    'relay-ME-primary'     // Middle East
   ];
 
-  // Map endpoints to their proper location hints
+  // Map endpoints to their location hints (same as getOptimalDO in relay-worker.ts)
   private static readonly ENDPOINT_HINTS: Record<string, string> = {
     'relay-WNAM-primary': 'wnam',
     'relay-ENAM-primary': 'enam',
@@ -88,9 +94,9 @@ export class RelayWebSocket implements DurableObject {
     'relay-EEUR-primary': 'eeur',
     'relay-APAC-primary': 'apac',
     'relay-OC-primary': 'oc',
-    'relay-SAM-primary': 'enam',  // SAM redirects to ENAM
-    'relay-AFR-primary': 'weur',   // AFR redirects to WEUR
-    'relay-ME-primary': 'eeur'     // ME redirects to EEUR
+    'relay-SAM-primary': 'sam',
+    'relay-AFR-primary': 'afr',
+    'relay-ME-primary': 'me'
   };
 
   constructor(state: DurableObjectState, env: Env) {
@@ -102,37 +108,16 @@ export class RelayWebSocket implements DurableObject {
     this.doName = 'unknown';
     this.processedEvents = new Map();
     this.queryCache = new Map();
-    this.queryCacheIndex = new Map();
     this.activeQueries = new Map();
     this.paymentCache = new Map();
-    this.lastActivityTime = Date.now();
   }
 
-  // Alarm handler - called when scheduled alarm fires
+  // Alarms are no longer scheduled: a recurring one would keep waking hibernated DOs.
+  // This only handles alarms set by earlier versions.
   async alarm(): Promise<void> {
-    console.log(`Alarm triggered for DO ${this.doName}`);
-
-    const now = Date.now();
-    const idleTime = now - this.lastActivityTime;
-
-    // Get active WebSocket count
-    const activeWebSockets = this.state.getWebSockets();
-    const activeCount = activeWebSockets.length;
-
-    console.log(`DO ${this.doName} - Active WebSockets: ${activeCount}, Idle time: ${idleTime}ms`);
-
-    // If no active connections, clean up and don't reschedule
-    if (activeCount === 0) {
-      console.log(`Cleaning up DO ${this.doName} - no active connections`);
+    if (this.state.getWebSockets().length === 0) {
       await this.cleanup();
-      // Don't set another alarm - let the DO be evicted
-      return;
     }
-
-    // If still active, schedule next cleanup check
-    const nextAlarm = now + this.IDLE_TIMEOUT;
-    await this.state.storage.setAlarm(nextAlarm);
-    console.log(`Next alarm scheduled for DO ${this.doName} in ${this.IDLE_TIMEOUT}ms`);
   }
 
   // Cleanup method to clear caches and sessions
@@ -141,7 +126,6 @@ export class RelayWebSocket implements DurableObject {
 
     // Clear in-memory caches
     this.queryCache.clear();
-    this.queryCacheIndex.clear();
     this.activeQueries.clear();
     this.paymentCache.clear();
     this.processedEvents.clear();
@@ -184,7 +168,10 @@ export class RelayWebSocket implements DurableObject {
       }
 
       if (keysToDelete.length > 0) {
-        await this.state.storage.delete(keysToDelete);
+        // Storage deletes at most 128 keys per call
+        for (let i = 0; i < keysToDelete.length; i += 128) {
+          await this.state.storage.delete(keysToDelete.slice(i, i + 128));
+        }
         console.log(`Cleaned up ${keysToDelete.length} orphaned subscription entries`);
       }
     } catch (error) {
@@ -192,16 +179,26 @@ export class RelayWebSocket implements DurableObject {
     }
   }
 
-  // Schedule alarm if one doesn't exist
-  private async scheduleAlarmIfNeeded(): Promise<void> {
-    const existingAlarm = await this.state.storage.getAlarm();
-
-    // Only schedule if no alarm exists
-    if (existingAlarm === null) {
-      const alarmTime = Date.now() + this.IDLE_TIMEOUT;
-      await this.state.storage.setAlarm(alarmTime);
-      console.log(`Scheduled first alarm for DO ${this.doName}`);
-    }
+  // Rebuild a session after hibernation from its WebSocket attachment
+  private async restoreSession(ws: WebSocket, attachment: SessionAttachment): Promise<WebSocketSession> {
+    const subscriptions = await this.loadSubscriptions(attachment.sessionId);
+    const limits = attachment.rateLimits;
+    const session: WebSocketSession = {
+      id: attachment.sessionId,
+      webSocket: ws,
+      subscriptions,
+      pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity, limits?.event),
+      reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity, limits?.req),
+      giftWrapRateLimiter: new RateLimiter(GIFT_WRAP_RATE_LIMIT.rate, GIFT_WRAP_RATE_LIMIT.capacity, limits?.giftWrap),
+      bookmark: attachment.bookmark,
+      host: attachment.host,
+      // NIP-42: auth persists for the connection lifetime per spec
+      challenge: attachment.challenge || (AUTH_REQUIRED ? this.generateAuthChallenge() : undefined),
+      authenticatedPubkeys: new Set(attachment.authenticatedPubkeys || []),
+      hasPaid: attachment.hasPaid
+    };
+    this.sessions.set(attachment.sessionId, session);
+    return session;
   }
 
   // Storage helper methods for subscriptions
@@ -235,6 +232,38 @@ export class RelayWebSocket implements DurableObject {
     return null;
   }
 
+  // Whether the pubkey has paid. False when the database can't tell, to prevent unpaid access.
+  private async isPaid(pubkey: string): Promise<boolean> {
+    let hasPaid = await this.getCachedPaymentStatus(pubkey);
+    if (hasPaid === null) {
+      hasPaid = await hasPaidForRelay(pubkey, this.env);
+      if (hasPaid !== null) {
+        this.setCachedPaymentStatus(pubkey, hasPaid);
+      }
+    }
+    return hasPaid === true;
+  }
+
+  // Gift wraps are signed by throwaway keys, so check the people involved instead:
+  // the authenticated sender or a recipient must be allowed on this relay
+  private async isGiftWrapAllowed(session: WebSocketSession, event: NostrEvent): Promise<boolean> {
+    const senders = Array.from(session.authenticatedPubkeys);
+    if (senders.some(pubkey => blockedPubkeys.has(pubkey))) return false;
+
+    const recipients = event.tags.filter(tag => tag[0] === 'p' && isHexPubkey(tag[1])).map(tag => tag[1]);
+    for (const pubkey of [...senders, ...recipients.slice(0, 10)]) {
+      if (isPubkeyAllowed(pubkey) && (!PAY_TO_RELAY_ENABLED || await this.isPaid(pubkey))) return true;
+    }
+    return false;
+  }
+
+  // Without NIP-42 there is no way to tell who is asking, so nothing is withheld
+  private canReceive(session: WebSocketSession, event: NostrEvent): boolean {
+    if (!AUTH_REQUIRED || !PRIVATE_KINDS.includes(event.kind)) return true;
+    return session.authenticatedPubkeys.has(event.pubkey) ||
+      event.tags.some(tag => tag[0] === 'p' && session.authenticatedPubkeys.has(tag[1]));
+  }
+
   private setCachedPaymentStatus(pubkey: string, hasPaid: boolean): void {
     this.paymentCache.set(pubkey, {
       hasPaid,
@@ -254,58 +283,16 @@ export class RelayWebSocket implements DurableObject {
     }
   }
 
-  // Helper to generate global cache key
-  private async generateGlobalCacheKey(filters: NostrFilter[], bookmark: string): Promise<string> {
-    const cacheData = JSON.stringify({ filters, bookmark });
-    const buffer = new TextEncoder().encode(cacheData);
-    const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-    return `https://nosflare-query-cache/${hashHex}`;
-  }
-
-  // Query cache methods with deduplication and global caching
+  // Query cache with deduplication. Entries are dropped as soon as a matching event arrives,
+  // so they can be shared between sessions whatever their D1 bookmark.
   private async getCachedOrQuery(filters: NostrFilter[], bookmark: string): Promise<QueryResult> {
-    // Create cache key from filters and bookmark
-    const cacheKey = JSON.stringify({ filters, bookmark });
+    const cacheKey = JSON.stringify(filters);
 
     // Check if identical query is in flight (deduplication)
-    if (this.activeQueries.has(cacheKey)) {
+    const activeQuery = this.activeQueries.get(cacheKey);
+    if (activeQuery) {
       console.log('Returning in-flight query result (deduplication)');
-      return await this.activeQueries.get(cacheKey)!;
-    }
-
-    // Check Cloudflare global cache first
-    try {
-      const globalCache = caches.default;
-      const globalCacheKey = await this.generateGlobalCacheKey(filters, bookmark);
-      const globalCached = await globalCache.match(globalCacheKey);
-
-      if (globalCached) {
-        // Check if the cached response has expired (max-age not enforced by Cache API internally)
-        const cachedDate = globalCached.headers.get('X-Cache-Time');
-        if (cachedDate && Date.now() - parseInt(cachedDate) > 300000) {
-          console.log('Global cache entry expired, deleting');
-          await globalCache.delete(globalCacheKey);
-        } else {
-          console.log('Returning globally cached query result');
-          const result = await globalCached.json() as QueryResult;
-
-          // Also update local cache for faster subsequent access
-          this.queryCache.set(cacheKey, {
-            result,
-            timestamp: Date.now(),
-            accessCount: 1,
-            lastAccessed: Date.now()
-          });
-          this.addToCacheIndex(cacheKey, filters);
-
-          return result;
-        }
-      }
-    } catch (error) {
-      console.error('Error checking global cache:', error);
-      // Continue to local cache/query if global cache fails
+      return await activeQuery;
     }
 
     // Check local cache
@@ -325,44 +312,29 @@ export class RelayWebSocket implements DurableObject {
     try {
       const result = await queryPromise;
 
-      // Cache the result locally
-      this.queryCache.set(cacheKey, {
-        result,
-        timestamp: Date.now(),
-        accessCount: 1,
-        lastAccessed: Date.now()
-      });
-
-      // Index this cache entry for efficient invalidation
-      this.addToCacheIndex(cacheKey, filters);
-
-      // Clean up old cache entries if cache is too large
-      if (this.queryCache.size > this.MAX_CACHE_SIZE) {
-        this.cleanupQueryCache();
-      }
-
-      // Store in Cloudflare global cache
-      try {
-        const globalCache = caches.default;
-        const globalCacheKey = await this.generateGlobalCacheKey(filters, bookmark);
-        const response = new Response(JSON.stringify(result), {
-          headers: {
-            'Content-Type': 'application/json',
-            'Cache-Control': 'public, max-age=300',
-            'X-Cache-Time': Date.now().toString()
-          }
+      // Cache the result locally, unless the query failed (no bookmark) or an event
+      // arrived while it ran (no longer in activeQueries)
+      if (result.bookmark && this.activeQueries.get(cacheKey) === queryPromise) {
+        this.queryCache.set(cacheKey, {
+          filters,
+          result,
+          timestamp: Date.now(),
+          accessCount: 1,
+          lastAccessed: Date.now()
         });
-        await globalCache.put(globalCacheKey, response);
-        console.log('Stored query result in global cache');
-      } catch (error) {
-        console.error('Error storing in global cache:', error);
-        // Continue even if global cache storage fails
+
+        // Clean up old cache entries if cache is too large
+        if (this.queryCache.size > this.MAX_CACHE_SIZE) {
+          this.cleanupQueryCache();
+        }
       }
 
       return result;
     } finally {
       // Remove from active queries
-      this.activeQueries.delete(cacheKey);
+      if (this.activeQueries.get(cacheKey) === queryPromise) {
+        this.activeQueries.delete(cacheKey);
+      }
     }
   }
 
@@ -372,7 +344,6 @@ export class RelayWebSocket implements DurableObject {
     for (const [key, entry] of this.queryCache.entries()) {
       if (now - entry.timestamp > this.QUERY_CACHE_TTL) {
         this.queryCache.delete(key);
-        this.removeFromCacheIndex(key);
       }
     }
 
@@ -393,108 +364,23 @@ export class RelayWebSocket implements DurableObject {
       // Remove lowest 20% scoring entries
       const toRemove = Math.floor(this.MAX_CACHE_SIZE * 0.2);
       for (let i = 0; i < toRemove; i++) {
-        const key = scoredEntries[i].key;
-        this.queryCache.delete(key);
-        this.removeFromCacheIndex(key);
+        this.queryCache.delete(scoredEntries[i].key);
       }
 
       console.log(`Evicted ${toRemove} low-scoring cache entries (LFU)`);
     }
   }
 
-  // Add cache entry to index for efficient invalidation
-  private addToCacheIndex(cacheKey: string, filters: NostrFilter[]): void {
-    for (const filter of filters) {
-      // Index by kinds
-      if (filter.kinds) {
-        for (const kind of filter.kinds) {
-          const indexKey = `kind:${kind}`;
-          if (!this.queryCacheIndex.has(indexKey)) {
-            this.queryCacheIndex.set(indexKey, new Set());
-          }
-          this.queryCacheIndex.get(indexKey)!.add(cacheKey);
-        }
-      }
-
-      // Index by authors
-      if (filter.authors) {
-        for (const author of filter.authors) {
-          const indexKey = `author:${author}`;
-          if (!this.queryCacheIndex.has(indexKey)) {
-            this.queryCacheIndex.set(indexKey, new Set());
-          }
-          this.queryCacheIndex.get(indexKey)!.add(cacheKey);
-        }
-      }
-
-      // Index by tag filters (#p, #e, #a, etc.)
-      for (const [key, values] of Object.entries(filter)) {
-        if (key.startsWith('#') && Array.isArray(values)) {
-          const tagName = key.substring(1);
-          for (const value of values) {
-            const indexKey = `tag:${tagName}:${value}`;
-            if (!this.queryCacheIndex.has(indexKey)) {
-              this.queryCacheIndex.set(indexKey, new Set());
-            }
-            this.queryCacheIndex.get(indexKey)!.add(cacheKey);
-          }
-        }
-      }
-    }
-  }
-
-  // Remove cache entry from index
-  private removeFromCacheIndex(cacheKey: string): void {
-    // Remove this cache key from all index entries
-    for (const [indexKey, cacheKeys] of this.queryCacheIndex.entries()) {
-      cacheKeys.delete(cacheKey);
-      // Clean up empty index entries
-      if (cacheKeys.size === 0) {
-        this.queryCacheIndex.delete(indexKey);
-      }
-    }
-  }
-
+  // Drop cached results the event belongs in, or that hold events it deletes or replaces
   private invalidateRelevantCaches(event: NostrEvent): void {
-    // Optimized cache invalidation using index (for local cache only)
-    const keysToInvalidate = new Set<string>();
+    // Queries still running may have missed the event, so don't share or cache them
+    this.activeQueries.clear();
 
-    // O(1) lookup by kind
-    const kindKey = `kind:${event.kind}`;
-    if (this.queryCacheIndex.has(kindKey)) {
-      for (const cacheKey of this.queryCacheIndex.get(kindKey)!) {
-        keysToInvalidate.add(cacheKey);
+    for (const [key, entry] of this.queryCache.entries()) {
+      if (this.matchesFilters(event, entry.filters) || entry.result.events.some(cached =>
+        cached.pubkey === event.pubkey && (event.kind === 5 || cached.kind === event.kind))) {
+        this.queryCache.delete(key);
       }
-    }
-
-    // O(1) lookup by author
-    const authorKey = `author:${event.pubkey}`;
-    if (this.queryCacheIndex.has(authorKey)) {
-      for (const cacheKey of this.queryCacheIndex.get(authorKey)!) {
-        keysToInvalidate.add(cacheKey);
-      }
-    }
-
-    // O(1) lookup by tags (p, e, a, etc.)
-    for (const tag of event.tags) {
-      if (tag.length >= 2) {
-        const tagKey = `tag:${tag[0]}:${tag[1]}`;
-        if (this.queryCacheIndex.has(tagKey)) {
-          for (const cacheKey of this.queryCacheIndex.get(tagKey)!) {
-            keysToInvalidate.add(cacheKey);
-          }
-        }
-      }
-    }
-
-    // Invalidate collected keys from local cache
-    for (const key of keysToInvalidate) {
-      this.queryCache.delete(key);
-      this.removeFromCacheIndex(key);
-    }
-
-    if (keysToInvalidate.size > 0) {
-      console.log(`Invalidated ${keysToInvalidate.size} local cache entries for event ${event.id} (kind:${event.kind}, author:${event.pubkey.substring(0, 8)}...)`);
     }
   }
 
@@ -538,6 +424,7 @@ export class RelayWebSocket implements DurableObject {
       subscriptions: new Map(),
       pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity),
       reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
+      giftWrapRateLimiter: new RateLimiter(GIFT_WRAP_RATE_LIMIT.rate, GIFT_WRAP_RATE_LIMIT.capacity),
       bookmark: 'first-unconstrained',
       host,
       challenge: AUTH_REQUIRED ? this.generateAuthChallenge() : undefined,
@@ -565,10 +452,6 @@ export class RelayWebSocket implements DurableObject {
       this.sendAuth(server, session.challenge);
     }
 
-    // Update activity time and schedule alarm
-    this.lastActivityTime = Date.now();
-    await this.scheduleAlarmIfNeeded();
-
     console.log(`New WebSocket session: ${sessionId} on DO ${this.doName}`);
 
     return new Response(null, {
@@ -579,9 +462,6 @@ export class RelayWebSocket implements DurableObject {
 
   // WebSocket Hibernation API handler methods
   async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
-    // Track activity
-    this.lastActivityTime = Date.now();
-
     const attachment = ws.deserializeAttachment() as SessionAttachment | null;
     if (!attachment) {
       console.error('No session attachment found');
@@ -596,34 +476,18 @@ export class RelayWebSocket implements DurableObject {
       if (attachment.doName && this.doName === 'unknown') {
         this.doName = attachment.doName;
       }
-      // Load subscriptions from storage
-      const subscriptions = await this.loadSubscriptions(attachment.sessionId);
-
-      // Recreate session from attachment (after hibernation)
-      // NIP-42: Restore auth state from attachment - auth persists for connection lifetime per spec
-      const restoredPubkeys = new Set(attachment.authenticatedPubkeys || []);
-      const isAuthenticated = restoredPubkeys.size > 0;
-
-      session = {
-        id: attachment.sessionId,
-        webSocket: ws,
-        subscriptions,
-        pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity),
-        reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
-        bookmark: attachment.bookmark,
-        host: attachment.host,
-        // NIP-42: Restore challenge from attachment, or generate new one if not present
-        challenge: attachment.challenge || (AUTH_REQUIRED ? this.generateAuthChallenge() : undefined),
-        authenticatedPubkeys: restoredPubkeys,
-        // Restore payment status from attachment (survives hibernation)
-        hasPaid: attachment.hasPaid
-      };
-      this.sessions.set(attachment.sessionId, session);
+      session = await this.restoreSession(ws, attachment);
 
       // Only send AUTH challenge after hibernation if client is NOT already authenticated
-      if (AUTH_REQUIRED && !isAuthenticated && session.challenge) {
+      if (AUTH_REQUIRED && session.authenticatedPubkeys.size === 0 && session.challenge) {
         this.sendAuth(ws, session.challenge);
       }
+    }
+
+    const messageLength = typeof message === 'string' ? message.length : message.byteLength;
+    if (messageLength > getLimit('max_message_length')) {
+      this.sendError(ws, `invalid: message too large (max ${getLimit('max_message_length')})`);
+      return;
     }
 
     try {
@@ -647,7 +511,12 @@ export class RelayWebSocket implements DurableObject {
         doName: this.doName,
         hasPaid: session.hasPaid,
         authenticatedPubkeys: Array.from(session.authenticatedPubkeys),
-        challenge: session.challenge
+        challenge: session.challenge,
+        rateLimits: {
+          event: session.pubkeyRateLimiter.snapshot(),
+          req: session.reqRateLimiter.snapshot(),
+          giftWrap: session.giftWrapRateLimiter.snapshot()
+        }
       };
       ws.serializeAttachment(updatedAttachment);
 
@@ -670,11 +539,9 @@ export class RelayWebSocket implements DurableObject {
       // Clean up stored subscriptions
       await this.deleteSubscriptions(attachment.sessionId);
 
-      // If no more active WebSockets, delete the alarm to allow DO eviction
-      const activeWebSockets = this.state.getWebSockets();
-      if (activeWebSockets.length === 0) {
-        await this.state.storage.deleteAlarm();
-        console.log(`Deleted alarm for DO ${this.doName} - no active connections remaining`);
+      // The closing socket can still be listed here
+      if (this.state.getWebSockets().every(other => other === ws)) {
+        await this.cleanup();
       }
     }
   }
@@ -684,6 +551,7 @@ export class RelayWebSocket implements DurableObject {
     if (attachment) {
       console.error(`WebSocket error for session ${attachment.sessionId}:`, error);
       this.sessions.delete(attachment.sessionId);
+      await this.deleteSubscriptions(attachment.sessionId);
     }
   }
 
@@ -767,11 +635,8 @@ export class RelayWebSocket implements DurableObject {
         return;
       }
 
-      // Check required fields (content can be empty string but not null/undefined)
-      if (!event.id || !event.pubkey || !event.sig || !event.created_at ||
-        event.kind === undefined || !Array.isArray(event.tags) ||
-        event.content === undefined || event.content === null) {
-        this.sendOK(session.webSocket, event.id || '', false, 'invalid: missing required fields');
+      if (!isWellFormedEvent(event)) {
+        this.sendOK(session.webSocket, typeof event.id === 'string' ? event.id : '', false, 'invalid: missing or malformed fields');
         return;
       }
 
@@ -798,13 +663,21 @@ export class RelayWebSocket implements DurableObject {
         }
       }
 
-      // Rate limiting (skip for excluded kinds)
-      if (!excludedRateLimitKinds.has(event.kind)) {
-        if (!session.pubkeyRateLimiter.removeToken()) {
+      // Rate limiting (skip for excluded kinds). Gift wraps always have their own limit.
+      if (event.kind === 1059 || !excludedRateLimitKinds.has(event.kind)) {
+        const rateLimiter = event.kind === 1059 ? session.giftWrapRateLimiter : session.pubkeyRateLimiter;
+        if (!rateLimiter.removeToken()) {
           console.log(`Rate limit exceeded for pubkey ${event.pubkey}`);
           this.sendOK(session.webSocket, event.id, false, 'rate-limited: slow down there chief');
           return;
         }
+      }
+
+      // Size, timestamp, expiration and proof of work limits
+      const limitError = checkEventLimits(event);
+      if (limitError) {
+        this.sendOK(session.webSocket, event.id, false, limitError);
+        return;
       }
 
       // Verify signature
@@ -816,22 +689,9 @@ export class RelayWebSocket implements DurableObject {
       }
 
       // Check if pay to relay is enabled
-      // Skip for kind 1059 (gift wrap) since the pubkey is a throwaway key with no payment record
+      // Kind 1059 (gift wrap) is checked below since its pubkey is a throwaway key with no payment record
       if (PAY_TO_RELAY_ENABLED && event.kind !== 1059) {
-        // Check per-pubkey cache first, then fall back to D1
-        let hasPaid = await this.getCachedPaymentStatus(event.pubkey);
-
-        if (hasPaid === null) {
-          // Not in cache, check database
-          hasPaid = await hasPaidForRelay(event.pubkey, this.env);
-          if (hasPaid !== null) {
-            this.setCachedPaymentStatus(event.pubkey, hasPaid);
-          }
-        }
-
-        // Block unless we know for certain they've paid.
-        // On DB errors (null), deny the event to prevent unpaid access.
-        if (hasPaid !== true) {
+        if (!await this.isPaid(event.pubkey)) {
           const protocol = 'https:';
           const relayUrl = `${protocol}//${session.host}`;
           console.error(`Event denied. Pubkey ${event.pubkey} has not paid for relay access.`);
@@ -840,7 +700,12 @@ export class RelayWebSocket implements DurableObject {
         }
       }
 
-      // Check if pubkey is allowed (bypassed for kind 1059)
+      if (event.kind === 1059 && !await this.isGiftWrapAllowed(session, event)) {
+        this.sendOK(session.webSocket, event.id, false, 'blocked: neither the sender nor a recipient has access to this relay');
+        return;
+      }
+
+      // Check if pubkey is allowed (kind 1059 was checked above)
       if (event.kind !== 1059 && !isPubkeyAllowed(event.pubkey)) {
         console.error(`Event denied. Pubkey ${event.pubkey} is not allowed.`);
         this.sendOK(session.webSocket, event.id, false, 'blocked: pubkey not allowed');
@@ -901,6 +766,65 @@ export class RelayWebSocket implements DurableObject {
     }
   }
 
+  // Returns the reason a filter is rejected, or null if it is valid
+  private validateFilter(session: WebSocketSession, filter: any): string | null {
+    if (typeof filter !== 'object' || filter === null || Array.isArray(filter)) {
+      return 'invalid: filter must be an object';
+    }
+
+    for (const field of ['ids', 'authors', 'kinds']) {
+      if (filter[field] !== undefined && !Array.isArray(filter[field])) {
+        return `invalid: ${field} must be an array`;
+      }
+    }
+    if (filter.ids?.some((id: unknown) => !isHexPubkey(id))) {
+      return 'invalid: ids must be 64 character lowercase hex';
+    }
+    if (filter.authors?.some((author: unknown) => !isHexPubkey(author))) {
+      return 'invalid: authors must be 64 character lowercase hex';
+    }
+    if (filter.ids?.length > 5000) {
+      return 'invalid: too many event IDs (max 5000)';
+    }
+
+    if (filter.kinds?.some((kind: unknown) => !Number.isInteger(kind))) {
+      return 'invalid: kinds must be integers';
+    }
+    const blockedKinds = (filter.kinds || []).filter((kind: number) => !isEventKindAllowed(kind));
+    if (blockedKinds.length > 0) {
+      return `blocked: kinds ${blockedKinds.join(', ')} not allowed`;
+    }
+
+    for (const field of ['since', 'until', 'limit']) {
+      if (filter[field] !== undefined && (!Number.isSafeInteger(filter[field]) || filter[field] < 0)) {
+        return `invalid: ${field} must be a non-negative integer`;
+      }
+    }
+    if (filter.cursor !== undefined && !(typeof filter.cursor === 'string' && /^\d{1,15}:[a-f0-9]{64}$/.test(filter.cursor))) {
+      return 'invalid: cursor must be <created_at>:<event id>';
+    }
+
+    const tagKeys = Object.keys(filter).filter(key => key.startsWith('#'));
+    if (tagKeys.length > MAX_TAG_FILTERS) {
+      return `invalid: too many tag filters (max ${MAX_TAG_FILTERS})`;
+    }
+    for (const key of tagKeys) {
+      if (!Array.isArray(filter[key]) || filter[key].some((value: unknown) => typeof value !== 'string')) {
+        return `invalid: ${key} must be an array of strings`;
+      }
+    }
+
+    // Asking only for direct messages requires being one of the parties. Broader filters are
+    // accepted, and canReceive() withholds other people's messages from the results.
+    if (AUTH_REQUIRED && filter.kinds?.length > 0 && !(filter.ids?.length > 0) &&
+      filter.kinds.every((kind: number) => PRIVATE_KINDS.includes(kind)) &&
+      ![...(filter.authors || []), ...(filter['#p'] || [])].some(pubkey => session.authenticatedPubkeys.has(pubkey))) {
+      return 'restricted: direct messages are only available to their sender and recipients';
+    }
+
+    return null;
+  }
+
   private async handleReq(session: WebSocketSession, message: any[]): Promise<void> {
     const [_, subscriptionId, ...filters] = message;
 
@@ -928,55 +852,24 @@ export class RelayWebSocket implements DurableObject {
       return;
     }
 
-    // Validate each filter
+    if (filters.length > getLimit('max_filters')) {
+      this.sendClosed(session.webSocket, subscriptionId, `invalid: too many filters (max ${getLimit('max_filters')})`);
+      return;
+    }
+    if (!session.subscriptions.has(subscriptionId) && session.subscriptions.size >= getLimit('max_subscriptions')) {
+      this.sendClosed(session.webSocket, subscriptionId, `restricted: too many subscriptions (max ${getLimit('max_subscriptions')})`);
+      return;
+    }
+
+    // Validate each filter and cap its limit
+    const maxLimit = Math.min(getLimit('max_limit'), 500);
     for (const filter of filters) {
-      if (typeof filter !== 'object' || filter === null) {
-        this.sendClosed(session.webSocket, subscriptionId, 'invalid: filter must be an object');
+      const filterError = this.validateFilter(session, filter);
+      if (filterError) {
+        this.sendClosed(session.webSocket, subscriptionId, filterError);
         return;
       }
-
-      // Validate IDs format
-      if (filter.ids) {
-        for (const id of filter.ids) {
-          if (!/^[a-f0-9]{64}$/.test(id)) {
-            this.sendClosed(session.webSocket, subscriptionId, `invalid: Invalid event ID format: ${id}`);
-            return;
-          }
-        }
-      }
-
-      // Validate authors format
-      if (filter.authors) {
-        for (const author of filter.authors) {
-          if (!/^[a-f0-9]{64}$/.test(author)) {
-            this.sendClosed(session.webSocket, subscriptionId, `invalid: Invalid author pubkey format: ${author}`);
-            return;
-          }
-        }
-      }
-
-      // Check blocked kinds
-      if (filter.kinds) {
-        const blockedKinds = filter.kinds.filter((kind: number) => !isEventKindAllowed(kind));
-        if (blockedKinds.length > 0) {
-          console.error(`Blocked kinds in subscription: ${blockedKinds.join(', ')}`);
-          this.sendClosed(session.webSocket, subscriptionId, `blocked: kinds ${blockedKinds.join(', ')} not allowed`);
-          return;
-        }
-      }
-
-      // Validate limits
-      if (filter.ids && filter.ids.length > 5000) {
-        this.sendClosed(session.webSocket, subscriptionId, 'invalid: too many event IDs (max 5000)');
-        return;
-      }
-
-      // Cap limit at 5000 if it's too high or set default if not provided
-      if (filter.limit && filter.limit > 500) {
-        filter.limit = 500;
-      } else if (!filter.limit) {
-        filter.limit = 500;
-      }
+      filter.limit = Math.min(filter.limit || maxLimit, maxLimit);
     }
 
     // Store subscription
@@ -991,14 +884,17 @@ export class RelayWebSocket implements DurableObject {
       // Query events with caching
       const result = await this.getCachedOrQuery(filters, session.bookmark);
 
-      // Update session bookmark
-      if (result.bookmark) {
+      // Update session bookmark. Bookmarks sort oldest to newest, and a cached result can be
+      // older than what this session has already seen.
+      if (result.bookmark && (session.bookmark === 'first-unconstrained' || result.bookmark > session.bookmark)) {
         session.bookmark = result.bookmark;
       }
 
       // Send events to client
       for (const event of result.events) {
-        this.sendEvent(session.webSocket, subscriptionId, event);
+        if (this.canReceive(session, event) && !isExpired(event)) {
+          this.sendEvent(session.webSocket, subscriptionId, event);
+        }
       }
 
       // Send EOSE
@@ -1131,8 +1027,8 @@ export class RelayWebSocket implements DurableObject {
     // Broadcast to local sessions
     await this.broadcastToLocalSessions(event);
 
-    // Broadcast to other DOs
-    await this.broadcastToOtherDOs(event);
+    // Broadcast to other DOs without holding up this session's next message
+    this.state.waitUntil(this.broadcastToOtherDOs(event));
   }
 
   private async broadcastToLocalSessions(event: NostrEvent): Promise<void> {
@@ -1148,24 +1044,10 @@ export class RelayWebSocket implements DurableObject {
       // Get or recreate session
       let session = this.sessions.get(attachment.sessionId);
       if (!session) {
-        // Load subscriptions from storage
-        const subscriptions = await this.loadSubscriptions(attachment.sessionId);
-
-        // Recreate minimal session for broadcast (restore NIP-42 auth state from attachment)
-        session = {
-          id: attachment.sessionId,
-          webSocket: ws,
-          subscriptions,
-          pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity),
-          reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
-          bookmark: attachment.bookmark,
-          host: attachment.host,
-          challenge: attachment.challenge || (AUTH_REQUIRED ? this.generateAuthChallenge() : undefined),
-          authenticatedPubkeys: new Set(attachment.authenticatedPubkeys || []),
-          hasPaid: attachment.hasPaid
-        };
-        this.sessions.set(attachment.sessionId, session);
+        session = await this.restoreSession(ws, attachment);
       }
+
+      if (!this.canReceive(session, event)) continue;
 
       for (const [subscriptionId, filters] of session.subscriptions) {
         if (this.matchesFilters(event, filters)) {
