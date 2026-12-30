@@ -33,19 +33,19 @@ export const relayInfo: RelayInfo = {
 
   // Relay limitations
   limitation: {
-    // max_message_length: 524288, // 512KB
-    // max_subscriptions: 300,
-    // max_limit: 10000,
-    // max_subid_length: 256,
-    // max_event_tags: 2000,
-    // max_content_length: 70000,
-    // min_pow_difficulty: 0,
+    max_message_length: 524288, // 512KB
+    max_subscriptions: 300,
+    max_limit: 500,
+    max_subid_length: 64,
+    max_event_tags: 2000,
+    max_content_length: 70000,
+    min_pow_difficulty: 0,
     auth_required: AUTH_REQUIRED,
     payment_required: PAY_TO_RELAY_ENABLED,
     restricted_writes: PAY_TO_RELAY_ENABLED,
-    // created_at_lower_limit: 0,
-    // created_at_upper_limit: 2147483647,
-    // default_limit: 10000
+    created_at_lower_limit: 0,
+    created_at_upper_limit: 2147483647,
+    default_limit: 500
   },
 
   // Event retention policies (uncomment and configure as needed):
@@ -156,7 +156,6 @@ export const allowedTags = new Set<string>([
 export const PUBKEY_RATE_LIMIT = { rate: 10 / 60000, capacity: 10 }; // 10 EVENT messages per min
 export const REQ_RATE_LIMIT = { rate: 50 / 60000, capacity: 50 }; // 50 REQ messages per min
 export const excludedRateLimitKinds = new Set<number>([
-  1059
   // ... kinds to exclude from EVENT rate limiting Ex: 1, 2, 3
 ]);
 

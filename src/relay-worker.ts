@@ -26,11 +26,19 @@ const {
 // Query optimization constants
 const GLOBAL_MAX_EVENTS = 500;
 const MAX_QUERY_COMPLEXITY = 1000;
-const CHUNK_SIZE = 500;
+const CHUNK_SIZE = 90; // Keep under Cloudflare D1's 100 bound-parameter limit per statement
+
+// Isolate-level database initialization cache
+let dbInitialized = false;
+let dbInitPromise: Promise<void> | null = null;
 
 // Database initialization
 async function initializeDatabase(db: D1Database): Promise<void> {
-  const dropSession = db.withSession('first-primary');
+  if (dbInitialized) return;
+  if (dbInitPromise) return dbInitPromise;
+
+  dbInitPromise = (async () => {
+    const dropSession = db.withSession('first-primary');
 
   try {
     await dropSession.prepare(`
@@ -97,6 +105,7 @@ async function initializeDatabase(db: D1Database): Promise<void> {
     ).first().catch(() => null);
 
     if (initCheck && initCheck.value === '1') {
+      dbInitialized = true;
       console.log("Database already initialized");
       return;
     }
@@ -301,23 +310,46 @@ async function initializeDatabase(db: D1Database): Promise<void> {
     await session.prepare("ANALYZE tags").run();
     await session.prepare("ANALYZE event_tags_cache_multi").run();
 
+    dbInitialized = true;
     console.log("Database initialization completed!");
   } catch (error) {
+    dbInitPromise = null;
     console.error("Failed to initialize database:", error);
     throw error;
   }
+  })();
+
+  return dbInitPromise;
 }
+
+const HEX64_REGEX = /^[a-f0-9]{64}$/;
+const HEX128_REGEX = /^[a-f0-9]{128}$/;
 
 // Event verification
 async function verifyEventSignature(event: NostrEvent): Promise<boolean> {
   try {
-    const signatureBytes = hexToBytes(event.sig);
+    if (!event || typeof event !== 'object') return false;
+    if (typeof event.id !== 'string' || !HEX64_REGEX.test(event.id)) return false;
+    if (typeof event.pubkey !== 'string' || !HEX64_REGEX.test(event.pubkey)) return false;
+    if (typeof event.sig !== 'string' || !HEX128_REGEX.test(event.sig)) return false;
+    if (typeof event.created_at !== 'number' || !Number.isSafeInteger(event.created_at)) return false;
+    if (typeof event.kind !== 'number' || !Number.isSafeInteger(event.kind) || event.kind < 0) return false;
+    if (!Array.isArray(event.tags) || typeof event.content !== 'string') return false;
+
     const serializedEventData = serializeEventForSigning(event);
     const messageHashBuffer = await crypto.subtle.digest(
       "SHA-256",
       new TextEncoder().encode(serializedEventData)
     );
     const messageHash = new Uint8Array(messageHashBuffer);
+
+    // NIP-01: Verify event.id matches the SHA-256 hash of the serialized event
+    if (bytesToHex(messageHash) !== event.id) {
+      console.error(`Event ID mismatch for event ${event.id}`);
+      return false;
+    }
+
+    const signatureBytes = hexToBytes(event.sig);
     const publicKeyBytes = hexToBytes(event.pubkey);
     return schnorr.verify(signatureBytes, messageHash, publicKeyBytes);
   } catch (error) {
@@ -338,10 +370,12 @@ function serializeEventForSigning(event: NostrEvent): string {
 }
 
 function hexToBytes(hexString: string): Uint8Array {
-  if (hexString.length % 2 !== 0) throw new Error("Invalid hex string");
+  if (typeof hexString !== 'string' || hexString.length === 0 || hexString.length % 2 !== 0 || !/^[a-f0-9]+$/i.test(hexString)) {
+    throw new Error("Invalid hex string");
+  }
   const bytes = new Uint8Array(hexString.length / 2);
   for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hexString.substr(i * 2, 2), 16);
+    bytes[i] = parseInt(hexString.substring(i * 2, i * 2 + 2), 16);
   }
   return bytes;
 }
