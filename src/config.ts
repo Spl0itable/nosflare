@@ -217,3 +217,38 @@ export function isTagAllowed(tag: string): boolean {
   }
   return !blockedTags.has(tag);
 }
+
+export function getPowDifficulty(eventId: string): number {
+  let difficulty = 0;
+  for (let i = 0; i < eventId.length; i++) {
+    const nibble = parseInt(eventId[i], 16);
+    if (isNaN(nibble)) return 0;
+    if (nibble === 0) {
+      difficulty += 4;
+    } else {
+      if (nibble >= 8) difficulty += 0;
+      else if (nibble >= 4) difficulty += 1;
+      else if (nibble >= 2) difficulty += 2;
+      else difficulty += 3;
+      break;
+    }
+  }
+  return difficulty;
+}
+
+export function getEventExpiration(event: NostrEvent): number | null {
+  for (const tag of event.tags) {
+    if (tag[0] === 'expiration' && tag[1]) {
+      const exp = parseInt(tag[1], 10);
+      if (!isNaN(exp) && exp > 0) {
+        return exp;
+      }
+    }
+  }
+  return null;
+}
+
+export function isEventExpired(event: NostrEvent, nowSeconds: number = Math.floor(Date.now() / 1000)): boolean {
+  const exp = getEventExpiration(event);
+  return exp !== null && exp <= nowSeconds;
+}

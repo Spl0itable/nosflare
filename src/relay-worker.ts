@@ -21,6 +21,7 @@ const {
   DB_PRUNE_BATCH_SIZE,
   DB_PRUNE_TARGET_GB,
   pruneProtectedKinds,
+  isEventExpired,
 } = config;
 
 // Query optimization constants
@@ -311,13 +312,20 @@ async function initializeDatabase(db: D1Database): Promise<void> {
 // Event verification
 async function verifyEventSignature(event: NostrEvent): Promise<boolean> {
   try {
-    const signatureBytes = hexToBytes(event.sig);
+    if (!/^[a-f0-9]{64}$/.test(event.id) || !/^[a-f0-9]{64}$/.test(event.pubkey) || !/^[a-f0-9]{128}$/.test(event.sig)) {
+      return false;
+    }
     const serializedEventData = serializeEventForSigning(event);
     const messageHashBuffer = await crypto.subtle.digest(
       "SHA-256",
       new TextEncoder().encode(serializedEventData)
     );
     const messageHash = new Uint8Array(messageHashBuffer);
+    const computedId = bytesToHex(messageHash);
+    if (computedId !== event.id) {
+      return false;
+    }
+    const signatureBytes = hexToBytes(event.sig);
     const publicKeyBytes = hexToBytes(event.pubkey);
     return schnorr.verify(signatureBytes, messageHash, publicKeyBytes);
   } catch (error) {
@@ -400,25 +408,32 @@ async function savePaidPubkey(pubkey: string, env: Env): Promise<boolean> {
 
 // Fetches kind 0 event from fallback relay
 function fetchEventFromFallbackRelay(pubkey: string): Promise<NostrEvent | null> {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
     const fallbackRelayUrl = 'wss://relay.primal.net';
     const ws = new WebSocket(fallbackRelayUrl);
     let hasClosed = false;
 
     const closeWebSocket = (subscriptionId: string | null) => {
-      if (!hasClosed && ws.readyState === WebSocket.OPEN) {
-        if (subscriptionId) {
-          ws.send(JSON.stringify(["CLOSE", subscriptionId]));
-        }
-        ws.close();
+      if (!hasClosed) {
         hasClosed = true;
-        console.log('WebSocket connection to fallback relay closed');
+        try {
+          if (ws.readyState === WebSocket.OPEN && subscriptionId) {
+            ws.send(JSON.stringify(["CLOSE", subscriptionId]));
+          }
+          ws.close();
+        } catch (_) {}
       }
     };
 
+    const timer = setTimeout(() => {
+      if (!hasClosed) {
+        closeWebSocket(null);
+        resolve(null);
+      }
+    }, 5000);
+
     ws.addEventListener('open', () => {
-      console.log("WebSocket connection to fallback relay opened.");
-      const subscriptionId = Math.random().toString(36).substr(2, 9);
+      const subscriptionId = Math.random().toString(36).slice(2, 11);
       const filters = {
         kinds: [0],
         authors: [pubkey],
@@ -428,52 +443,41 @@ function fetchEventFromFallbackRelay(pubkey: string): Promise<NostrEvent | null>
       ws.send(reqMessage);
     });
 
-    ws.addEventListener('message', event => {
+    ws.addEventListener('message', async event => {
       try {
         // @ts-ignore - Cloudflare Workers WebSocket event has data property
         const message = JSON.parse(event.data) as NostrMessage;
 
-        // Handle EVENT message
         if (message[0] === "EVENT" && message[1]) {
           const eventData = message[2];
-          if (eventData.kind === 0 && eventData.pubkey === pubkey) {
-            console.log("Received kind 0 event from fallback relay.");
+          if (eventData && eventData.kind === 0 && eventData.pubkey === pubkey) {
+            clearTimeout(timer);
             closeWebSocket(message[1]);
-            resolve(eventData);
+            const valid = await verifyEventSignature(eventData);
+            resolve(valid ? eventData : null);
           }
-        }
-
-        // Handle EOSE message
-        else if (message[0] === "EOSE") {
-          console.log("EOSE received from fallback relay, no kind 0 event found.");
+        } else if (message[0] === "EOSE") {
+          clearTimeout(timer);
           closeWebSocket(message[1]);
           resolve(null);
         }
       } catch (error) {
-        console.error(`Error processing fallback relay event for pubkey ${pubkey}: ${error}`);
-        reject(error);
+        clearTimeout(timer);
+        closeWebSocket(null);
+        resolve(null);
       }
     });
 
-    ws.addEventListener('error', (error: Event) => {
-      console.error(`WebSocket error with fallback relay:`, error);
-      ws.close();
-      hasClosed = true;
-      reject(error);
+    ws.addEventListener('error', () => {
+      clearTimeout(timer);
+      closeWebSocket(null);
+      resolve(null);
     });
 
     ws.addEventListener('close', () => {
+      clearTimeout(timer);
       hasClosed = true;
-      console.log('Fallback relay WebSocket connection closed.');
     });
-
-    setTimeout(() => {
-      if (!hasClosed) {
-        console.log('Timeout reached. Closing WebSocket connection to fallback relay.');
-        closeWebSocket(null);
-        reject(new Error(`No response from fallback relay for pubkey ${pubkey}`));
-      }
-    }, 5000);
   });
 }
 
@@ -531,13 +535,20 @@ async function validateNIP05FromKind0(pubkey: string, env: Env): Promise<boolean
 
 async function validateNIP05(nip05Address: string, pubkey: string): Promise<boolean> {
   try {
-    const [name, domain] = nip05Address.split('@');
+    if (typeof nip05Address !== 'string' || nip05Address.length > 320) {
+      return false;
+    }
+    const parts = nip05Address.split('@');
+    if (parts.length !== 2) {
+      return false;
+    }
+    const name = parts[0].toLowerCase();
+    const domain = parts[1].toLowerCase();
 
-    if (!domain) {
-      throw new Error(`Invalid NIP-05 address format: ${nip05Address}`);
+    if (!name || !domain || !/^[a-z0-9-_.]+$/.test(name) || !/^([a-z0-9-]+\.)+[a-z]{2,}$/.test(domain)) {
+      return false;
     }
 
-    // Check blocked/allowed domains
     if (blockedNip05Domains.has(domain)) {
       console.error(`NIP-05 domain is blocked: ${domain}`);
       return false;
@@ -548,9 +559,15 @@ async function validateNIP05(nip05Address: string, pubkey: string): Promise<bool
       return false;
     }
 
-    // Fetch the NIP-05 data
-    const url = `https://${domain}/.well-known/nostr.json?name=${name}`;
-    const response = await fetch(url);
+    const url = `https://${domain}/.well-known/nostr.json?name=${encodeURIComponent(name)}`;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 4000);
+    let response: Response;
+    try {
+      response = await fetch(url, { signal: controller.signal });
+    } finally {
+      clearTimeout(timeoutId);
+    }
 
     if (!response.ok) {
       console.error(`Failed to fetch NIP-05 data from ${url}: ${response.statusText}`);
@@ -559,13 +576,15 @@ async function validateNIP05(nip05Address: string, pubkey: string): Promise<bool
 
     const nip05Data = await response.json() as Nip05Response;
 
-    if (!nip05Data.names || !nip05Data.names[name]) {
-      console.error(`NIP-05 data does not contain a matching public key for ${name}`);
+    if (!nip05Data.names) {
       return false;
     }
 
-    const nip05Pubkey = nip05Data.names[name];
-    return nip05Pubkey === pubkey;
+    const nip05Pubkey = nip05Data.names[name] || nip05Data.names[parts[0]];
+    if (typeof nip05Pubkey !== 'string') {
+      return false;
+    }
+    return nip05Pubkey.toLowerCase() === pubkey.toLowerCase();
 
   } catch (error) {
     console.error(`Error validating NIP-05 address: ${error}`);
@@ -661,17 +680,19 @@ async function saveEventToDatabase(event: NostrEvent, env: Env): Promise<{ succe
       ).bind(event.kind, event.pubkey).first();
 
       if (existing) {
-        if (event.created_at <= (existing.created_at as number)) {
+        const existingCreatedAt = existing.created_at as number;
+        const existingId = existing.id as string;
+        if (event.created_at < existingCreatedAt || (event.created_at === existingCreatedAt && event.id >= existingId)) {
           return { success: false, message: "duplicate: a newer or equal replaceable event already exists", bookmark: session.getBookmark() ?? undefined };
         }
-        // Delete the older event and its associated data
-        const oldId = existing.id as string;
+        const oldId = existingId;
         await session.batch([
           session.prepare("DELETE FROM tags WHERE event_id = ?").bind(oldId),
           session.prepare("DELETE FROM content_hashes WHERE event_id = ?").bind(oldId),
           session.prepare("DELETE FROM event_tags_cache_multi WHERE event_id = ?").bind(oldId),
           session.prepare("DELETE FROM events WHERE id = ?").bind(oldId),
         ]);
+        await cache.delete(new Request(`https://event-cache/${oldId}`));
         console.log(`Replaced older event ${oldId} with newer event ${event.id} (kind ${event.kind})`);
       }
     }
@@ -686,17 +707,19 @@ async function saveEventToDatabase(event: NostrEvent, env: Env): Promise<{ succe
       ).bind(event.kind, event.pubkey, dTag).first();
 
       if (existing) {
-        if (event.created_at <= (existing.created_at as number)) {
+        const existingCreatedAt = existing.created_at as number;
+        const existingId = existing.id as string;
+        if (event.created_at < existingCreatedAt || (event.created_at === existingCreatedAt && event.id >= existingId)) {
           return { success: false, message: "duplicate: a newer or equal parameterized replaceable event already exists", bookmark: session.getBookmark() ?? undefined };
         }
-        // Delete the older event and its associated data
-        const oldId = existing.id as string;
+        const oldId = existingId;
         await session.batch([
           session.prepare("DELETE FROM tags WHERE event_id = ?").bind(oldId),
           session.prepare("DELETE FROM content_hashes WHERE event_id = ?").bind(oldId),
           session.prepare("DELETE FROM event_tags_cache_multi WHERE event_id = ?").bind(oldId),
           session.prepare("DELETE FROM events WHERE id = ?").bind(oldId),
         ]);
+        await cache.delete(new Request(`https://event-cache/${oldId}`));
         console.log(`Replaced older parameterized event ${oldId} with newer event ${event.id} (kind ${event.kind}, d=${dTag})`);
       }
     }
@@ -845,43 +868,51 @@ async function saveEventToDatabase(event: NostrEvent, env: Env): Promise<{ succe
 // Helper function for kind 5
 async function processDeletionEvent(event: NostrEvent, env: Env): Promise<{ success: boolean; message: string; bookmark?: string }> {
   console.log(`Processing deletion event ${event.id}`);
-  const deletedEventIds = event.tags.filter(tag => tag[0] === "e").map(tag => tag[1]);
+  const deletedEventIds = event.tags.filter(tag => tag[0] === "e" && typeof tag[1] === "string" && /^[a-f0-9]{64}$/.test(tag[1])).map(tag => tag[1]);
+  const deletedCoordinates = event.tags.filter(tag => tag[0] === "a" && typeof tag[1] === "string").map(tag => tag[1]);
 
   const session = env.RELAY_DATABASE.withSession('first-primary');
 
-  if (deletedEventIds.length === 0) {
-    return { success: true, message: "No events to delete", bookmark: session.getBookmark() ?? undefined };
+  if (deletedEventIds.length === 0 && deletedCoordinates.length === 0) {
+    const saveResult = await saveEventToDatabase(event, env);
+    return { success: true, message: "No events to delete", bookmark: saveResult.bookmark ?? (session.getBookmark() ?? undefined) };
   }
 
   let deletedCount = 0;
   const errors: string[] = [];
-  const idsToDelete: string[] = [];
+  const idsToDeleteSet = new Set<string>();
 
-  // Verify ownership for all events in a single query
   if (deletedEventIds.length > 0) {
     try {
-      const ownerPlaceholders = deletedEventIds.map(() => '?').join(',');
-      const ownerResult = await session.prepare(
-        `SELECT id, pubkey FROM events WHERE id IN (${ownerPlaceholders})`
-      ).bind(...deletedEventIds).all();
+      const idChunks = chunkArray(deletedEventIds, CHUNK_SIZE);
+      const eventOwners = new Map<string, { pubkey: string; kind: number }>();
 
-      const eventOwners = new Map<string, string>();
-      for (const row of ownerResult.results) {
-        eventOwners.set(row.id as string, row.pubkey as string);
+      for (const chunk of idChunks) {
+        const ownerPlaceholders = chunk.map(() => '?').join(',');
+        const ownerResult = await session.prepare(
+          `SELECT id, pubkey, kind FROM events WHERE id IN (${ownerPlaceholders})`
+        ).bind(...chunk).all();
+
+        for (const row of ownerResult.results) {
+          eventOwners.set(row.id as string, { pubkey: row.pubkey as string, kind: row.kind as number });
+        }
       }
 
       for (const eventId of deletedEventIds) {
-        const ownerPubkey = eventOwners.get(eventId);
-        if (!ownerPubkey) {
+        const ownerInfo = eventOwners.get(eventId);
+        if (!ownerInfo) {
           console.warn(`Event ${eventId} not found in D1. Nothing to delete (may be in queue).`);
           continue;
         }
-        if (ownerPubkey !== event.pubkey) {
+        if (ownerInfo.pubkey !== event.pubkey) {
           console.warn(`Event ${eventId} does not belong to pubkey ${event.pubkey}. Skipping deletion.`);
           errors.push(`unauthorized: cannot delete event ${eventId} - wrong pubkey`);
           continue;
         }
-        idsToDelete.push(eventId);
+        if (ownerInfo.kind === 5) {
+          continue;
+        }
+        idsToDeleteSet.add(eventId);
       }
     } catch (error) {
       console.error('Error checking event ownership:', error);
@@ -889,22 +920,54 @@ async function processDeletionEvent(event: NostrEvent, env: Env): Promise<{ succ
     }
   }
 
-  // Second pass: batch delete all verified events in one D1 call
+  if (deletedCoordinates.length > 0) {
+    try {
+      for (const coord of deletedCoordinates) {
+        const firstColon = coord.indexOf(':');
+        const secondColon = firstColon !== -1 ? coord.indexOf(':', firstColon + 1) : -1;
+        if (firstColon === -1 || secondColon === -1) continue;
+
+        const kindNum = parseInt(coord.slice(0, firstColon), 10);
+        const coordPubkey = coord.slice(firstColon + 1, secondColon);
+        const dTag = coord.slice(secondColon + 1);
+
+        if (isNaN(kindNum) || kindNum === 5) continue;
+        if (coordPubkey !== event.pubkey) {
+          errors.push(`unauthorized: cannot delete coordinate ${coord} - wrong pubkey`);
+          continue;
+        }
+
+        const coordResult = await session.prepare(
+          "SELECT id FROM events WHERE kind = ? AND pubkey = ? AND COALESCE(tag_d, '') = ? AND created_at <= ?"
+        ).bind(kindNum, event.pubkey, dTag, event.created_at).all();
+
+        for (const row of coordResult.results) {
+          idsToDeleteSet.add(row.id as string);
+        }
+      }
+    } catch (error) {
+      console.error('Error checking coordinate ownership:', error);
+      errors.push('error checking coordinate ownership');
+    }
+  }
+
+  const idsToDelete = Array.from(idsToDeleteSet);
+
   if (idsToDelete.length > 0) {
     try {
-      const deleteStatements: ReturnType<typeof session.prepare>[] = [];
-      for (const eventId of idsToDelete) {
-        deleteStatements.push(
-          session.prepare("DELETE FROM tags WHERE event_id = ?").bind(eventId),
-          session.prepare("DELETE FROM content_hashes WHERE event_id = ?").bind(eventId),
-          session.prepare("DELETE FROM event_tags_cache_multi WHERE event_id = ?").bind(eventId),
-          session.prepare("DELETE FROM events WHERE id = ?").bind(eventId),
-        );
-      }
-
-      // Execute in chunks of 100 (D1 batch limit)
-      for (let i = 0; i < deleteStatements.length; i += 100) {
-        await session.batch(deleteStatements.slice(i, i + 100));
+      const idChunks = chunkArray(idsToDelete, 200);
+      const cache = caches.default;
+      for (const chunk of idChunks) {
+        const placeholders = chunk.map(() => '?').join(',');
+        await session.batch([
+          session.prepare(`DELETE FROM tags WHERE event_id IN (${placeholders})`).bind(...chunk),
+          session.prepare(`DELETE FROM content_hashes WHERE event_id IN (${placeholders})`).bind(...chunk),
+          session.prepare(`DELETE FROM event_tags_cache_multi WHERE event_id IN (${placeholders})`).bind(...chunk),
+          session.prepare(`DELETE FROM events WHERE id IN (${placeholders})`).bind(...chunk),
+        ]);
+        for (const deletedId of chunk) {
+          await cache.delete(new Request(`https://event-cache/${deletedId}`));
+        }
       }
 
       deletedCount = idsToDelete.length;
@@ -918,7 +981,7 @@ async function processDeletionEvent(event: NostrEvent, env: Env): Promise<{ succ
   // Save the deletion event itself
   const saveResult = await saveEventToDatabase(event, env);
 
-  if (errors.length > 0) {
+  if (errors.length > 0 && deletedCount === 0) {
     return { success: false, message: errors[0], bookmark: saveResult.bookmark ?? (session.getBookmark() ?? undefined) };
   }
 
@@ -1437,144 +1500,77 @@ function buildQuery(filter: NostrFilter): { sql: string; params: any[] } {
 // Helper function to handle chunked queries
 async function queryDatabaseChunked(filter: NostrFilter, bookmark: string, env: Env): Promise<{ events: NostrEvent[] }> {
   const session = env.RELAY_DATABASE.withSession(bookmark);
-  const allRows = new Map<string, any>(); // Collect rows first, dedupe by ID
+  const allRows = new Map<string, any>();
 
-  // Create a base filter with everything except the large arrays
-  const baseFilter: NostrFilter = { ...filter };
-  const needsChunking = {
-    ids: false,
-    authors: false,
-    kinds: false,
-    tags: {} as Record<string, boolean>
+  let subFilters: NostrFilter[] = [{ ...filter }];
+
+  const expandChunks = <T>(key: string, values: T[]) => {
+    const chunks = chunkArray(values, CHUNK_SIZE);
+    const nextFilters: NostrFilter[] = [];
+    for (const sf of subFilters) {
+      for (const chunk of chunks) {
+        nextFilters.push({ ...sf, [key]: chunk });
+      }
+    }
+    subFilters = nextFilters;
   };
 
-  // Identify what needs chunking and remove from base filter
   if (filter.ids && filter.ids.length > CHUNK_SIZE) {
-    needsChunking.ids = true;
-    delete baseFilter.ids;
+    expandChunks('ids', filter.ids);
   }
 
   if (filter.authors && filter.authors.length > CHUNK_SIZE) {
-    needsChunking.authors = true;
-    delete baseFilter.authors;
+    expandChunks('authors', filter.authors);
   }
 
   if (filter.kinds && filter.kinds.length > CHUNK_SIZE) {
-    needsChunking.kinds = true;
-    delete baseFilter.kinds;
+    expandChunks('kinds', filter.kinds);
   }
 
-  // Check tag filters
   for (const [key, values] of Object.entries(filter)) {
     if (key.startsWith('#') && Array.isArray(values) && values.length > CHUNK_SIZE) {
-      needsChunking.tags[key] = true;
-      delete baseFilter[key];
-    }
-  }
-
-  // Helper function to process string array chunks
-  const processStringChunks = async (filterType: 'ids' | 'authors' | string, values: string[]) => {
-    const chunks = chunkArray(values, CHUNK_SIZE);
-
-    for (const chunk of chunks) {
-      const chunkFilter = { ...baseFilter };
-
-      if (filterType === 'ids') {
-        chunkFilter.ids = chunk;
-      } else if (filterType === 'authors') {
-        chunkFilter.authors = chunk;
-      } else if (filterType.startsWith('#')) {
-        chunkFilter[filterType] = chunk;
-      }
-
-      const query = buildQuery(chunkFilter);
-
-      try {
-        const result = await session.prepare(query.sql)
-          .bind(...query.params)
-          .all();
-
-        for (const row of result.results) {
-          allRows.set(row.id as string, row);
-        }
-      } catch (error) {
-        console.error(`Error in chunk query: ${error}`);
+      if (values.every((v: any) => typeof v === 'string')) {
+        expandChunks(key, values as string[]);
       }
     }
-  };
-
-  // Helper function to process number array chunks
-  const processNumberChunks = async (filterType: 'kinds', values: number[]) => {
-    const chunks = chunkArray(values, CHUNK_SIZE);
-
-    for (const chunk of chunks) {
-      const chunkFilter = { ...baseFilter };
-      chunkFilter.kinds = chunk;
-
-      const query = buildQuery(chunkFilter);
-
-      try {
-        const result = await session.prepare(query.sql)
-          .bind(...query.params)
-          .all();
-
-        for (const row of result.results) {
-          allRows.set(row.id as string, row);
-        }
-      } catch (error) {
-        console.error(`Error in chunk query: ${error}`);
-      }
-    }
-  };
-
-  // Process each filter type that needs chunking
-  if (needsChunking.ids && filter.ids) {
-    await processStringChunks('ids', filter.ids);
   }
 
-  if (needsChunking.authors && filter.authors) {
-    await processStringChunks('authors', filter.authors);
-  }
+  const queries = subFilters.map(sf => {
+    const query = buildQuery(sf);
+    return session.prepare(query.sql).bind(...query.params);
+  });
 
-  if (needsChunking.kinds && filter.kinds) {
-    await processNumberChunks('kinds', filter.kinds);
-  }
-
-  // Process tag filters
-  for (const [tagKey, _] of Object.entries(needsChunking.tags)) {
-    const tagValues = filter[tagKey];
-    if (Array.isArray(tagValues) && tagValues.every((v: any) => typeof v === 'string')) {
-      await processStringChunks(tagKey, tagValues as string[]);
-    }
-  }
-
-  // If nothing needed chunking, just run the query as-is
-  if (!needsChunking.ids && !needsChunking.authors && !needsChunking.kinds && Object.keys(needsChunking.tags).length === 0) {
-    const query = buildQuery(filter);
-
+  for (let i = 0; i < queries.length; i += 100) {
     try {
-      const result = await session.prepare(query.sql)
-        .bind(...query.params)
-        .all();
-
-      for (const row of result.results) {
-        allRows.set(row.id as string, row);
+      const batchResults = await session.batch(queries.slice(i, i + 100));
+      for (const res of batchResults) {
+        if (res.success && res.results) {
+          for (const row of res.results as any[]) {
+            allRows.set(row.id as string, row);
+          }
+        }
       }
     } catch (error) {
-      console.error(`Error in query: ${error}`);
+      console.error(`Error in chunk query: ${error}`);
     }
   }
 
-  // Build events from collected rows
-  const events = Array.from(allRows.values()).map(row => ({
-    id: row.id as string,
-    pubkey: row.pubkey as string,
-    created_at: row.created_at as number,
-    kind: row.kind as number,
-    tags: JSON.parse(row.tags as string),
-    content: row.content as string,
-    sig: row.sig as string
-  }));
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const events: NostrEvent[] = [];
+  for (const row of allRows.values()) {
+    const ev: NostrEvent = {
+      id: row.id as string,
+      pubkey: row.pubkey as string,
+      created_at: row.created_at as number,
+      kind: row.kind as number,
+      tags: JSON.parse(row.tags as string),
+      content: row.content as string,
+      sig: row.sig as string
+    };
+    if (!isEventExpired(ev, nowSeconds)) {
+      events.push(ev);
+    }
+  }
   console.log(`Found ${events.length} events (chunked)`);
 
   return { events };
@@ -1586,20 +1582,18 @@ async function queryEvents(filters: NostrFilter[], bookmark: string, env: Env): 
     console.log(`Processing query with ${filters.length} filters and bookmark: ${bookmark}`);
     const session = env.RELAY_DATABASE.withSession(bookmark);
     const eventSet = new Map<string, NostrEvent>();
+    const nowSeconds = Math.floor(Date.now() / 1000);
 
-    // Separate filters into chunked vs batchable
     const chunkedFilters: NostrFilter[] = [];
     const batchableFilters: NostrFilter[] = [];
 
     for (const filter of filters) {
-      // Check query complexity
       const complexity = calculateQueryComplexity(filter);
       if (complexity > MAX_QUERY_COMPLEXITY) {
         console.warn(`Query too complex (complexity: ${complexity}), skipping filter`);
         continue;
       }
 
-      // Check if any array in the filter exceeds chunk size
       const needsChunking = (
         (filter.ids && filter.ids.length > CHUNK_SIZE) ||
         (filter.authors && filter.authors.length > CHUNK_SIZE) ||
@@ -1616,7 +1610,6 @@ async function queryEvents(filters: NostrFilter[], bookmark: string, env: Env): 
       }
     }
 
-    // Execute chunked filters sequentially
     let totalEventsRead = 0;
     for (const filter of chunkedFilters) {
       if (totalEventsRead >= GLOBAL_MAX_EVENTS) {
@@ -1633,85 +1626,55 @@ async function queryEvents(filters: NostrFilter[], bookmark: string, env: Env): 
       }
     }
 
-    // Execute batchable filters in parallel using D1 batch API
     if (batchableFilters.length > 0 && totalEventsRead < GLOBAL_MAX_EVENTS) {
-      // Precheck expensive tag queries with COUNT
-      const validFilters: NostrFilter[] = [];
-      for (const filter of batchableFilters) {
-        // Only precheck if filter has tag filters
-        const hasTagFilters = Object.keys(filter).some(key => key.startsWith('#'));
+      const queries = batchableFilters.map(filter => {
+        const query = buildQuery(filter);
+        return session.prepare(query.sql).bind(...query.params);
+      });
 
-        if (hasTagFilters) {
-          const countQuery = buildCountQuery(filter);
-          const countResult = await session.prepare(countQuery.sql).bind(...countQuery.params).first() as { count: number } | null;
-          const estimatedRows = (countResult?.count as number) || 0;
+      try {
+        const results = await session.batch(queries);
+        const allRows: any[] = [];
 
-          if (estimatedRows > 10000) {
-            console.warn(`Query precheck: estimated ${estimatedRows} rows, skipping filter to prevent timeout`);
-            continue;
-          } else {
-            console.log(`Query precheck: estimated ${estimatedRows} rows, proceeding`);
+        for (let i = 0; i < results.length; i++) {
+          const result = results[i];
+
+          if (i === 0 && result.meta) {
+            console.log({
+              servedByRegion: result.meta.served_by_region ?? "",
+              servedByPrimary: result.meta.served_by_primary ?? false,
+              batchSize: results.length
+            });
+          }
+
+          if (result.success && result.results) {
+            for (const row of result.results as any[]) {
+              if (totalEventsRead >= GLOBAL_MAX_EVENTS) break;
+              allRows.push(row);
+              totalEventsRead++;
+            }
+          } else if (!result.success) {
+            console.error(`Batch query ${i} failed:`, result.error);
           }
         }
 
-        validFilters.push(filter);
-      }
-
-      if (validFilters.length === 0) {
-        console.warn('All filters were too expensive after COUNT precheck');
-      } else {
-        const queries = validFilters.map(filter => {
-          const query = buildQuery(filter);
-          return session.prepare(query.sql).bind(...query.params);
-        });
-
-        try {
-          const results = await session.batch(queries);
-
-          // Collect all rows first
-          const allRows: any[] = [];
-
-          // Process all batch results
-          for (let i = 0; i < results.length; i++) {
-            const result = results[i];
-
-            // Log query metadata for first result
-            if (i === 0 && result.meta) {
-              console.log({
-                servedByRegion: result.meta.served_by_region ?? "",
-                servedByPrimary: result.meta.served_by_primary ?? false,
-                batchSize: results.length
-              });
-            }
-
-            if (result.success && result.results) {
-              for (const row of result.results as any[]) {
-                if (totalEventsRead >= GLOBAL_MAX_EVENTS) break;
-                allRows.push(row);
-                totalEventsRead++;
-              }
-            } else if (!result.success) {
-              console.error(`Batch query ${i} failed:`, result.error);
-            }
-          }
-
-          // Build events from collected rows
-          for (const row of allRows) {
-            const event: NostrEvent = {
-              id: row.id as string,
-              pubkey: row.pubkey as string,
-              created_at: row.created_at as number,
-              kind: row.kind as number,
-              tags: JSON.parse(row.tags as string),
-              content: row.content as string,
-              sig: row.sig as string
-            };
+        for (const row of allRows) {
+          const event: NostrEvent = {
+            id: row.id as string,
+            pubkey: row.pubkey as string,
+            created_at: row.created_at as number,
+            kind: row.kind as number,
+            tags: JSON.parse(row.tags as string),
+            content: row.content as string,
+            sig: row.sig as string
+          };
+          if (!isEventExpired(event, nowSeconds)) {
             eventSet.set(event.id, event);
           }
-        } catch (error: any) {
-          console.error(`Batch query execution error: ${error.message}`);
-          throw error;
         }
+      } catch (error: any) {
+        console.error(`Batch query execution error: ${error.message}`);
+        throw error;
       }
     }
 
@@ -2126,7 +2089,7 @@ function handleNIP05Request(url: URL): Response {
     });
   }
 
-  const pubkey = nip05Users[name.toLowerCase()];
+  const pubkey = nip05Users[name] || nip05Users[name.toLowerCase()];
   if (!pubkey) {
     return new Response(JSON.stringify({ error: "User not found" }), {
       status: 404,
@@ -2184,10 +2147,17 @@ async function handlePaymentNotification(request: Request, env: Env): Promise<Re
 
   try {
     const url = new URL(request.url);
-    const pubkey = url.searchParams.get('npub');
-
+    let pubkey = url.searchParams.get('npub') || url.searchParams.get('pubkey');
     if (!pubkey) {
-      return new Response(JSON.stringify({ error: 'Missing pubkey' }), {
+      const bodyText = await request.text().catch(() => '');
+      if (bodyText) {
+        const params = new URLSearchParams(bodyText);
+        pubkey = params.get('npub') || params.get('pubkey');
+      }
+    }
+
+    if (!pubkey || !/^[a-f0-9]{64}$/i.test(pubkey)) {
+      return new Response(JSON.stringify({ error: 'Missing or invalid hex pubkey' }), {
         status: 400,
         headers: {
           'Content-Type': 'application/json',
@@ -2196,7 +2166,7 @@ async function handlePaymentNotification(request: Request, env: Env): Promise<Re
       });
     }
 
-    const success = await savePaidPubkey(pubkey, env);
+    const success = await savePaidPubkey(pubkey.toLowerCase(), env);
 
     return new Response(JSON.stringify({
       success,
@@ -2433,15 +2403,20 @@ async function pruneOldEvents(session: D1DatabaseSession, targetSizeBytes: numbe
     }
 
     const eventIds = oldestEvents.results.map((row: any) => row.id as string);
-    const placeholders = eventIds.map(() => '?').join(',');
+    const idChunks = chunkArray(eventIds, 200);
+    let deletedCount = 0;
 
-    // Batch all deletes into a single D1 round-trip
-    const pruneResults = await session.batch([
-      session.prepare(`DELETE FROM event_tags_cache_multi WHERE event_id IN (${placeholders})`).bind(...eventIds),
-      session.prepare(`DELETE FROM events WHERE id IN (${placeholders})`).bind(...eventIds),
-    ]);
+    for (const chunk of idChunks) {
+      const placeholders = chunk.map(() => '?').join(',');
+      const pruneResults = await session.batch([
+        session.prepare(`DELETE FROM tags WHERE event_id IN (${placeholders})`).bind(...chunk),
+        session.prepare(`DELETE FROM content_hashes WHERE event_id IN (${placeholders})`).bind(...chunk),
+        session.prepare(`DELETE FROM event_tags_cache_multi WHERE event_id IN (${placeholders})`).bind(...chunk),
+        session.prepare(`DELETE FROM events WHERE id IN (${placeholders})`).bind(...chunk),
+      ]);
+      deletedCount += pruneResults[3]?.meta?.changes || chunk.length;
+    }
 
-    const deletedCount = pruneResults[1]?.meta?.changes || eventIds.length;
     totalEventsDeleted += deletedCount;
 
     console.log(`Pruned ${deletedCount} events (total: ${totalEventsDeleted})`);

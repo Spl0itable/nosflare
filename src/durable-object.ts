@@ -5,11 +5,14 @@ import {
   PAY_TO_RELAY_ENABLED,
   AUTH_REQUIRED,
   AUTH_TIMEOUT_MS,
+  relayInfo,
   isPubkeyAllowed,
   isEventKindAllowed,
   containsBlockedContent,
   isTagAllowed,
-  excludedRateLimitKinds
+  excludedRateLimitKinds,
+  getPowDifficulty,
+  isEventExpired
 } from './config';
 import { verifyEventSignature, hasPaidForRelay, processEvent, queryEvents } from './relay-worker';
 
@@ -23,6 +26,7 @@ interface SessionAttachment {
   // NIP-42: Persist auth state across hibernation
   authenticatedPubkeys?: string[];
   challenge?: string;
+  hasActiveSubs?: boolean;
 }
 
 // Cache entry interface with access tracking
@@ -553,7 +557,8 @@ export class RelayWebSocket implements DurableObject {
       doName: this.doName,
       // NIP-42: Persist auth state for hibernation survival
       authenticatedPubkeys: [],
-      challenge: session.challenge
+      challenge: session.challenge,
+      hasActiveSubs: false
     };
     server.serializeAttachment(attachment);
 
@@ -597,7 +602,9 @@ export class RelayWebSocket implements DurableObject {
         this.doName = attachment.doName;
       }
       // Load subscriptions from storage
-      const subscriptions = await this.loadSubscriptions(attachment.sessionId);
+      const subscriptions = attachment.hasActiveSubs === false
+        ? new Map<string, NostrFilter[]>()
+        : await this.loadSubscriptions(attachment.sessionId);
 
       // Recreate session from attachment (after hibernation)
       // NIP-42: Restore auth state from attachment - auth persists for connection lifetime per spec
@@ -628,10 +635,19 @@ export class RelayWebSocket implements DurableObject {
 
     try {
       let parsedMessage: any;
+      const maxMessageLength = relayInfo.limitation?.max_message_length || 524288;
 
       if (typeof message === 'string') {
+        if (message.length > maxMessageLength) {
+          this.sendError(ws, `Message exceeds maximum length of ${maxMessageLength} bytes`);
+          return;
+        }
         parsedMessage = JSON.parse(message);
       } else {
+        if (message.byteLength > maxMessageLength) {
+          this.sendError(ws, `Message exceeds maximum length of ${maxMessageLength} bytes`);
+          return;
+        }
         const decoder = new TextDecoder();
         const text = decoder.decode(message);
         parsedMessage = JSON.parse(text);
@@ -647,7 +663,8 @@ export class RelayWebSocket implements DurableObject {
         doName: this.doName,
         hasPaid: session.hasPaid,
         authenticatedPubkeys: Array.from(session.authenticatedPubkeys),
-        challenge: session.challenge
+        challenge: session.challenge,
+        hasActiveSubs: session.subscriptions.size > 0
       };
       ws.serializeAttachment(updatedAttachment);
 
@@ -768,10 +785,16 @@ export class RelayWebSocket implements DurableObject {
       }
 
       // Check required fields (content can be empty string but not null/undefined)
-      if (!event.id || !event.pubkey || !event.sig || !event.created_at ||
-        event.kind === undefined || !Array.isArray(event.tags) ||
-        event.content === undefined || event.content === null) {
-        this.sendOK(session.webSocket, event.id || '', false, 'invalid: missing required fields');
+      if (typeof event.id !== 'string' || typeof event.pubkey !== 'string' || typeof event.sig !== 'string' ||
+        typeof event.created_at !== 'number' || !Number.isInteger(event.created_at) || event.created_at <= 0 ||
+        typeof event.kind !== 'number' || !Number.isInteger(event.kind) || event.kind < 0 || event.kind > 65535 ||
+        !Array.isArray(event.tags) || typeof event.content !== 'string') {
+        this.sendOK(session.webSocket, typeof event.id === 'string' ? event.id : '', false, 'invalid: missing or malformed required fields');
+        return;
+      }
+
+      if (!/^[a-f0-9]{64}$/.test(event.id) || !/^[a-f0-9]{64}$/.test(event.pubkey) || !/^[a-f0-9]{128}$/.test(event.sig)) {
+        this.sendOK(session.webSocket, event.id, false, 'invalid: id, pubkey, or sig is not valid lowercase hex');
         return;
       }
 
@@ -779,6 +802,54 @@ export class RelayWebSocket implements DurableObject {
       if (event.kind === 22242) {
         this.sendOK(session.webSocket, event.id, false, 'invalid: kind 22242 events are for authentication only');
         return;
+      }
+
+      const maxTags = relayInfo.limitation?.max_event_tags || 2000;
+      if (event.tags.length > maxTags) {
+        this.sendOK(session.webSocket, event.id, false, `invalid: too many tags (max ${maxTags})`);
+        return;
+      }
+
+      for (const tag of event.tags) {
+        if (!Array.isArray(tag) || tag.length === 0 || !tag.every(item => typeof item === 'string')) {
+          this.sendOK(session.webSocket, event.id, false, 'invalid: tags must be non-empty arrays of strings');
+          return;
+        }
+      }
+
+      const maxContentLength = relayInfo.limitation?.max_content_length || 100000;
+      if (event.content.length > maxContentLength) {
+        this.sendOK(session.webSocket, event.id, false, `invalid: content exceeds max length of ${maxContentLength}`);
+        return;
+      }
+
+      const lowerLimit = relayInfo.limitation?.created_at_lower_limit;
+      if (typeof lowerLimit === 'number' && event.created_at < lowerLimit) {
+        this.sendOK(session.webSocket, event.id, false, 'invalid: event created_at is too old');
+        return;
+      }
+
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      const upperLimit = relayInfo.limitation?.created_at_upper_limit ?? (nowSeconds + 900);
+      if (event.created_at > upperLimit) {
+        this.sendOK(session.webSocket, event.id, false, 'invalid: event created_at is too far in the future');
+        return;
+      }
+
+      if (isEventExpired(event, nowSeconds)) {
+        this.sendOK(session.webSocket, event.id, false, 'invalid: event has expired');
+        return;
+      }
+
+      const minPow = relayInfo.limitation?.min_pow_difficulty || 0;
+      if (minPow > 0) {
+        const pow = getPowDifficulty(event.id);
+        const nonceTag = event.tags.find(t => t[0] === 'nonce');
+        const targetPow = nonceTag && nonceTag[2] ? parseInt(nonceTag[2], 10) : pow;
+        if (pow < minPow || (!isNaN(targetPow) && targetPow < minPow)) {
+          this.sendOK(session.webSocket, event.id, false, `pow: difficulty ${pow} is less than required ${minPow}`);
+          return;
+        }
       }
 
       // NIP-42: Check authentication
@@ -903,15 +974,22 @@ export class RelayWebSocket implements DurableObject {
 
   private async handleReq(session: WebSocketSession, message: any[]): Promise<void> {
     const [_, subscriptionId, ...filters] = message;
+    const maxSubIdLength = relayInfo.limitation?.max_subid_length || 64;
 
-    if (!subscriptionId || typeof subscriptionId !== 'string' || subscriptionId === '' || subscriptionId.length > 64) {
-      this.sendError(session.webSocket, 'Invalid subscription ID: must be non-empty string of max 64 chars');
+    if (!subscriptionId || typeof subscriptionId !== 'string' || subscriptionId === '' || subscriptionId.length > maxSubIdLength) {
+      this.sendError(session.webSocket, `Invalid subscription ID: must be non-empty string of max ${maxSubIdLength} chars`);
       return;
     }
 
     // NIP-42: Check authentication if required
     if (AUTH_REQUIRED && session.authenticatedPubkeys.size === 0) {
       this.sendClosed(session.webSocket, subscriptionId, 'auth-required: authentication required to subscribe');
+      return;
+    }
+
+    const maxSubscriptions = relayInfo.limitation?.max_subscriptions || 300;
+    if (!session.subscriptions.has(subscriptionId) && session.subscriptions.size >= maxSubscriptions) {
+      this.sendClosed(session.webSocket, subscriptionId, `error: maximum of ${maxSubscriptions} subscriptions reached`);
       return;
     }
 
@@ -928,17 +1006,32 @@ export class RelayWebSocket implements DurableObject {
       return;
     }
 
+    if (filters.length > 20) {
+      this.sendClosed(session.webSocket, subscriptionId, 'invalid: too many filters (max 20)');
+      return;
+    }
+
+    const maxLimit = Math.min(relayInfo.limitation?.max_limit || 500, 500);
+
     // Validate each filter
     for (const filter of filters) {
-      if (typeof filter !== 'object' || filter === null) {
+      if (typeof filter !== 'object' || filter === null || Array.isArray(filter)) {
         this.sendClosed(session.webSocket, subscriptionId, 'invalid: filter must be an object');
         return;
       }
 
       // Validate IDs format
-      if (filter.ids) {
+      if (filter.ids !== undefined) {
+        if (!Array.isArray(filter.ids)) {
+          this.sendClosed(session.webSocket, subscriptionId, 'invalid: ids must be an array');
+          return;
+        }
+        if (filter.ids.length > 5000) {
+          this.sendClosed(session.webSocket, subscriptionId, 'invalid: too many event IDs (max 5000)');
+          return;
+        }
         for (const id of filter.ids) {
-          if (!/^[a-f0-9]{64}$/.test(id)) {
+          if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) {
             this.sendClosed(session.webSocket, subscriptionId, `invalid: Invalid event ID format: ${id}`);
             return;
           }
@@ -946,9 +1039,17 @@ export class RelayWebSocket implements DurableObject {
       }
 
       // Validate authors format
-      if (filter.authors) {
+      if (filter.authors !== undefined) {
+        if (!Array.isArray(filter.authors)) {
+          this.sendClosed(session.webSocket, subscriptionId, 'invalid: authors must be an array');
+          return;
+        }
+        if (filter.authors.length > 5000) {
+          this.sendClosed(session.webSocket, subscriptionId, 'invalid: too many authors (max 5000)');
+          return;
+        }
         for (const author of filter.authors) {
-          if (!/^[a-f0-9]{64}$/.test(author)) {
+          if (typeof author !== 'string' || !/^[a-f0-9]{64}$/.test(author)) {
             this.sendClosed(session.webSocket, subscriptionId, `invalid: Invalid author pubkey format: ${author}`);
             return;
           }
@@ -956,7 +1057,11 @@ export class RelayWebSocket implements DurableObject {
       }
 
       // Check blocked kinds
-      if (filter.kinds) {
+      if (filter.kinds !== undefined) {
+        if (!Array.isArray(filter.kinds) || !filter.kinds.every((k: any) => typeof k === 'number' && Number.isInteger(k))) {
+          this.sendClosed(session.webSocket, subscriptionId, 'invalid: kinds must be an array of integers');
+          return;
+        }
         const blockedKinds = filter.kinds.filter((kind: number) => !isEventKindAllowed(kind));
         if (blockedKinds.length > 0) {
           console.error(`Blocked kinds in subscription: ${blockedKinds.join(', ')}`);
@@ -965,17 +1070,27 @@ export class RelayWebSocket implements DurableObject {
         }
       }
 
-      // Validate limits
-      if (filter.ids && filter.ids.length > 5000) {
-        this.sendClosed(session.webSocket, subscriptionId, 'invalid: too many event IDs (max 5000)');
-        return;
+      for (const [key, values] of Object.entries(filter)) {
+        if (key.startsWith('#')) {
+          if (!Array.isArray(values) || !values.every((v: any) => typeof v === 'string')) {
+            this.sendClosed(session.webSocket, subscriptionId, `invalid: tag filter ${key} must be an array of strings`);
+            return;
+          }
+          if (values.length > 5000) {
+            this.sendClosed(session.webSocket, subscriptionId, `invalid: too many values in tag filter ${key} (max 5000)`);
+            return;
+          }
+        }
       }
 
-      // Cap limit at 5000 if it's too high or set default if not provided
-      if (filter.limit && filter.limit > 500) {
-        filter.limit = 500;
-      } else if (!filter.limit) {
-        filter.limit = 500;
+      if (typeof filter.limit === 'number') {
+        if (filter.limit < 0) {
+          filter.limit = 0;
+        } else if (filter.limit > maxLimit) {
+          filter.limit = maxLimit;
+        }
+      } else {
+        filter.limit = maxLimit;
       }
     }
 
@@ -1136,6 +1251,10 @@ export class RelayWebSocket implements DurableObject {
   }
 
   private async broadcastToLocalSessions(event: NostrEvent): Promise<void> {
+    if (isEventExpired(event)) {
+      return;
+    }
+
     let broadcastCount = 0;
 
     // Get all active WebSockets (including hibernated ones)
@@ -1144,6 +1263,10 @@ export class RelayWebSocket implements DurableObject {
     for (const ws of activeWebSockets) {
       const attachment = ws.deserializeAttachment() as SessionAttachment | null;
       if (!attachment) continue;
+
+      if (attachment.hasActiveSubs === false && !this.sessions.has(attachment.sessionId)) {
+        continue;
+      }
 
       // Get or recreate session
       let session = this.sessions.get(attachment.sessionId);
