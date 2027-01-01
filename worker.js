@@ -6,6 +6,38 @@ var __export = (target, all) => {
 };
 
 // src/types.ts
+var isReplaceableKind = /* @__PURE__ */ __name((kind) => kind === 0 || kind === 3 || kind >= 1e4 && kind < 2e4, "isReplaceableKind");
+var isEphemeralKind = /* @__PURE__ */ __name((kind) => kind >= 2e4 && kind < 3e4, "isEphemeralKind");
+var isAddressableKind = /* @__PURE__ */ __name((kind) => kind >= 3e4 && kind < 4e4, "isAddressableKind");
+var _StoredEvent = class _StoredEvent {
+  constructor(id, pubkey, created_at, kind, rawTags, content, sig) {
+    this.id = id;
+    this.pubkey = pubkey;
+    this.created_at = created_at;
+    this.kind = kind;
+    this.rawTags = rawTags;
+    this.json = `{"id":${JSON.stringify(id)},"pubkey":${JSON.stringify(pubkey)},"created_at":${created_at},"kind":${kind},"tags":${rawTags},"content":${JSON.stringify(content)},"sig":${JSON.stringify(sig)}}`;
+  }
+  static from(event) {
+    return new _StoredEvent(event.id, event.pubkey, event.created_at, event.kind, JSON.stringify(event.tags), event.content, event.sig);
+  }
+  get tags() {
+    return this.parsedTags ?? (this.parsedTags = JSON.parse(this.rawTags));
+  }
+  isExpired(now) {
+    if (this.expiration === void 0) {
+      this.expiration = this.rawTags.includes('"expiration"') ? getExpiration(this.tags) : null;
+    }
+    return this.expiration !== null && this.expiration <= now;
+  }
+};
+__name(_StoredEvent, "StoredEvent");
+var StoredEvent = _StoredEvent;
+function getExpiration(tags) {
+  const value = Number(tags.find((tag) => tag[0] === "expiration")?.[1]);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+__name(getExpiration, "getExpiration");
 var _RateLimiter = class _RateLimiter {
   constructor(rate, capacity) {
     this.tokens = capacity;
@@ -21,11 +53,13 @@ var _RateLimiter = class _RateLimiter {
     this.tokens -= 1;
     return true;
   }
+  isIdle() {
+    this.refill();
+    return this.tokens >= this.capacity;
+  }
   refill() {
     const now = Date.now();
-    const elapsedTime = now - this.lastRefillTime;
-    const tokensToAdd = Math.floor(elapsedTime * this.fillRate);
-    this.tokens = Math.min(this.capacity, this.tokens + tokensToAdd);
+    this.tokens = Math.min(this.capacity, this.tokens + (now - this.lastRefillTime) * this.fillRate);
     this.lastRefillTime = now;
   }
 };
@@ -35,13 +69,22 @@ var RateLimiter = _RateLimiter;
 // src/config.ts
 var config_exports = {};
 __export(config_exports, {
+  ARCHIVE_SHARD_SIZE_GB: () => ARCHIVE_SHARD_SIZE_GB,
   AUTH_REQUIRED: () => AUTH_REQUIRED,
   AUTH_TIMEOUT_MS: () => AUTH_TIMEOUT_MS,
+  DB_ARCHIVE_ENABLED: () => DB_ARCHIVE_ENABLED,
   DB_PRUNE_BATCH_SIZE: () => DB_PRUNE_BATCH_SIZE,
   DB_PRUNE_TARGET_GB: () => DB_PRUNE_TARGET_GB,
   DB_PRUNING_ENABLED: () => DB_PRUNING_ENABLED,
   DB_SIZE_THRESHOLD_GB: () => DB_SIZE_THRESHOLD_GB,
+  LIMITS: () => LIMITS,
+  MAX_CONNECTIONS_PER_IP: () => MAX_CONNECTIONS_PER_IP,
+  MAX_CONNECTIONS_PER_SHARD: () => MAX_CONNECTIONS_PER_SHARD,
+  MAX_FILTER_VALUES_PER_SHARD: () => MAX_FILTER_VALUES_PER_SHARD,
+  MAX_OVERFLOW_SHARDS: () => MAX_OVERFLOW_SHARDS,
+  MESSAGE_RATE_LIMIT: () => MESSAGE_RATE_LIMIT,
   PAY_TO_RELAY_ENABLED: () => PAY_TO_RELAY_ENABLED,
+  PROTECTED_READ_KINDS: () => PROTECTED_READ_KINDS,
   PUBKEY_RATE_LIMIT: () => PUBKEY_RATE_LIMIT,
   RELAY_ACCESS_PRICE_SATS: () => RELAY_ACCESS_PRICE_SATS,
   REQ_RATE_LIMIT: () => REQ_RATE_LIMIT,
@@ -66,7 +109,8 @@ __export(config_exports, {
   nip05Users: () => nip05Users,
   pruneProtectedKinds: () => pruneProtectedKinds,
   relayInfo: () => relayInfo,
-  relayNpub: () => relayNpub
+  relayNpub: () => relayNpub,
+  zapRelays: () => zapRelays
 });
 var relayNpub = "npub16jdfqgazrkapk0yrqm9rdxlnys7ck39c7zmdzxtxqlmmpxg04r0sd733sv";
 var PAY_TO_RELAY_ENABLED = true;
@@ -78,9 +122,9 @@ var relayInfo = {
   description: "A serverless Nostr relay through Cloudflare Worker and D1 database",
   pubkey: "d49a9023a21dba1b3c8306ca369bf3243d8b44b8f0b6d1196607f7b0990fa8df",
   contact: "lux@fed.wtf",
-  supported_nips: [1, 2, 4, 5, 9, 11, 12, 13, 15, 16, 17, 20, 22, 25, 28, 33, 40, 42, 57],
+  supported_nips: [1, 2, 4, 5, 9, 11, 12, 13, 15, 16, 17, 20, 22, 25, 28, 33, 40, 42, 57, 59, 70],
   software: "https://github.com/Spl0itable/nosflare",
-  version: "7.9.45",
+  version: "7.9.46",
   icon: "https://raw.githubusercontent.com/Spl0itable/nosflare/main/images/flare.png",
   // Optional fields (uncomment as needed):
   // banner: "https://example.com/banner.jpg",
@@ -88,19 +132,18 @@ var relayInfo = {
   // terms_of_service: "https://example.com/terms.html",
   // Relay limitations
   limitation: {
-    // max_message_length: 524288, // 512KB
-    // max_subscriptions: 300,
-    // max_limit: 10000,
-    // max_subid_length: 256,
-    // max_event_tags: 2000,
-    // max_content_length: 70000,
-    // min_pow_difficulty: 0,
+    max_message_length: 524288,
+    max_subscriptions: 300,
+    max_limit: 500,
+    max_subid_length: 64,
+    max_event_tags: 5e3,
+    max_content_length: 262144,
+    min_pow_difficulty: 0,
     auth_required: AUTH_REQUIRED,
     payment_required: PAY_TO_RELAY_ENABLED,
-    restricted_writes: PAY_TO_RELAY_ENABLED
-    // created_at_lower_limit: 0,
-    // created_at_upper_limit: 2147483647,
-    // default_limit: 10000
+    restricted_writes: PAY_TO_RELAY_ENABLED,
+    created_at_upper_limit: 900,
+    default_limit: 500
   }
   // Event retention policies (uncomment and configure as needed):
   // retention: [
@@ -302,10 +345,19 @@ var excludedRateLimitKinds = /* @__PURE__ */ new Set([
   1059
   // ... kinds to exclude from EVENT rate limiting Ex: 1, 2, 3
 ]);
+var MESSAGE_RATE_LIMIT = { rate: 3e3 / 6e4, capacity: 1e3 };
+var MAX_CONNECTIONS_PER_IP = 50;
+var MAX_CONNECTIONS_PER_SHARD = 2e3;
+var MAX_FILTER_VALUES_PER_SHARD = 15e5;
+var MAX_OVERFLOW_SHARDS = 20;
+var PROTECTED_READ_KINDS = /* @__PURE__ */ new Set([4, 1059]);
+var zapRelays = ["wss://relay.damus.io", "wss://relay.primal.net", "wss://nos.lol"];
 var DB_PRUNING_ENABLED = true;
 var DB_SIZE_THRESHOLD_GB = 9;
 var DB_PRUNE_BATCH_SIZE = 1e3;
 var DB_PRUNE_TARGET_GB = 8;
+var DB_ARCHIVE_ENABLED = true;
+var ARCHIVE_SHARD_SIZE_GB = 8;
 var pruneProtectedKinds = /* @__PURE__ */ new Set([
   0,
   // Profile metadata
@@ -328,16 +380,12 @@ function isEventKindAllowed(kind) {
   return !blockedEventKinds.has(kind);
 }
 __name(isEventKindAllowed, "isEventKindAllowed");
+var normalizedBlockedContent = Array.from(blockedContent, (phrase) => phrase.toLowerCase());
 function containsBlockedContent(event) {
-  const lowercaseContent = (event.content || "").toLowerCase();
-  const lowercaseTags = event.tags.map((tag) => tag.join("").toLowerCase());
-  for (const blocked of blockedContent) {
-    const blockedLower = blocked.toLowerCase();
-    if (lowercaseContent.includes(blockedLower) || lowercaseTags.some((tag) => tag.includes(blockedLower))) {
-      return true;
-    }
-  }
-  return false;
+  if (normalizedBlockedContent.length === 0)
+    return false;
+  const haystacks = [event.content.toLowerCase(), ...event.tags.map((tag) => tag.join("").toLowerCase())];
+  return normalizedBlockedContent.some((phrase) => haystacks.some((text) => text.includes(phrase)));
 }
 __name(containsBlockedContent, "containsBlockedContent");
 function isTagAllowed(tag) {
@@ -347,6 +395,22 @@ function isTagAllowed(tag) {
   return !blockedTags.has(tag);
 }
 __name(isTagAllowed, "isTagAllowed");
+var configuredLimits = relayInfo.limitation ?? {};
+var MAX_QUERY_LIMIT = 500;
+var LIMITS = {
+  messageLength: configuredLimits.max_message_length ?? 524288,
+  subscriptions: configuredLimits.max_subscriptions ?? 300,
+  subscriptionIdLength: 64,
+  filtersPerRequest: 20,
+  filterValuesPerRequest: 1e4,
+  filterValuesPerSession: 5e4,
+  queryLimit: Math.min(configuredLimits.max_limit ?? MAX_QUERY_LIMIT, MAX_QUERY_LIMIT),
+  eventTags: configuredLimits.max_event_tags ?? 5e3,
+  contentLength: configuredLimits.max_content_length ?? 262144,
+  powDifficulty: configuredLimits.min_pow_difficulty ?? 0,
+  futureSeconds: configuredLimits.created_at_upper_limit ?? 900,
+  authenticatedPubkeys: 20
+};
 
 // node_modules/@noble/hashes/esm/crypto.js
 var crypto2 = typeof globalThis === "object" && "crypto" in globalThis ? globalThis.crypto : void 0;
@@ -2918,1400 +2982,1097 @@ var {
   checkValidNip05: checkValidNip052,
   blockedNip05Domains: blockedNip05Domains2,
   allowedNip05Domains: allowedNip05Domains2,
+  zapRelays: zapRelays2,
   DB_PRUNING_ENABLED: DB_PRUNING_ENABLED2,
+  DB_ARCHIVE_ENABLED: DB_ARCHIVE_ENABLED2,
   DB_SIZE_THRESHOLD_GB: DB_SIZE_THRESHOLD_GB2,
   DB_PRUNE_BATCH_SIZE: DB_PRUNE_BATCH_SIZE2,
   DB_PRUNE_TARGET_GB: DB_PRUNE_TARGET_GB2,
-  pruneProtectedKinds: pruneProtectedKinds2
+  ARCHIVE_SHARD_SIZE_GB: ARCHIVE_SHARD_SIZE_GB2,
+  pruneProtectedKinds: pruneProtectedKinds2,
+  MAX_OVERFLOW_SHARDS: MAX_OVERFLOW_SHARDS2,
+  LIMITS: LIMITS2
 } = config_exports;
-var GLOBAL_MAX_EVENTS = 500;
-var MAX_QUERY_COMPLEXITY = 1e3;
-var CHUNK_SIZE = 500;
+var GIGABYTE = 1024 * 1024 * 1024;
+var HEX_64 = /^[0-9a-f]{64}$/;
+var HEX_128 = /^[0-9a-f]{128}$/;
+var UNSTORABLE_TEXT = /\0|[\ud800-\udfff]/u;
+var INDEXED_TAGS = ["p", "e", "a", "t", "d", "r", "L", "s", "u"];
+var TAG_SELECTIVITY = ["e", "a", "d", "p", "r", "u", "t", "s", "L"];
+var MAX_TAG_VALUE_LENGTH = 1024;
+var MAX_TAG_CANDIDATES = 1e4;
+var MAX_RESULT_BYTES = 8 * 1024 * 1024;
+var SCHEMA_REVISION = "2";
+var INVOICE_LIFETIME_SECONDS = 7 * 86400;
+var encoder = new TextEncoder();
+var unixTime = /* @__PURE__ */ __name(() => Math.floor(Date.now() / 1e3), "unixTime");
+var delay = /* @__PURE__ */ __name((ms) => new Promise((resolve) => setTimeout(resolve, ms)), "delay");
+var quoteList = /* @__PURE__ */ __name((values) => values.map((value) => `'${value}'`).join(", "), "quoteList");
+var ARCHIVE_TABLES = [
+  `CREATE TABLE IF NOT EXISTS events (
+    id TEXT PRIMARY KEY,
+    pubkey TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    kind INTEGER NOT NULL,
+    tags TEXT NOT NULL,
+    content TEXT NOT NULL,
+    sig TEXT NOT NULL,
+    tag_d TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS tags (
+    event_id TEXT NOT NULL,
+    tag_name TEXT NOT NULL,
+    tag_value TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS event_tags_cache_multi (
+    event_id TEXT NOT NULL,
+    pubkey TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    tag_type TEXT NOT NULL,
+    tag_value TEXT NOT NULL,
+    PRIMARY KEY (event_id, tag_type, tag_value)
+  )`
+];
+var DATABASE_TABLES = [
+  `CREATE TABLE IF NOT EXISTS events (
+    id TEXT PRIMARY KEY,
+    pubkey TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    kind INTEGER NOT NULL,
+    tags TEXT NOT NULL,
+    content TEXT NOT NULL,
+    sig TEXT NOT NULL,
+    created_timestamp INTEGER DEFAULT (strftime('%s', 'now')),
+    tag_p TEXT,
+    tag_e TEXT,
+    tag_a TEXT,
+    tag_t TEXT,
+    tag_d TEXT,
+    tag_r TEXT,
+    tag_L TEXT,
+    tag_s TEXT,
+    tag_u TEXT,
+    reply_to_event_id TEXT,
+    root_event_id TEXT,
+    content_preview TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS tags (
+    event_id TEXT NOT NULL,
+    tag_name TEXT NOT NULL,
+    tag_value TEXT NOT NULL,
+    FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS event_tags_cache_multi (
+    event_id TEXT NOT NULL,
+    pubkey TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    tag_type TEXT NOT NULL CHECK(tag_type IN ('p', 'e', 'a', 't', 'd', 'r', 'L', 's', 'u')),
+    tag_value TEXT NOT NULL,
+    PRIMARY KEY (event_id, tag_type, tag_value)
+  )`,
+  `CREATE TABLE IF NOT EXISTS paid_pubkeys (
+    pubkey TEXT PRIMARY KEY,
+    paid_at INTEGER NOT NULL,
+    amount_sats INTEGER,
+    created_timestamp INTEGER DEFAULT (strftime('%s', 'now'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS payment_invoices (
+    invoice TEXT PRIMARY KEY,
+    pubkey TEXT NOT NULL,
+    verify_url TEXT,
+    created_at INTEGER NOT NULL,
+    checked_at INTEGER NOT NULL DEFAULT 0,
+    paid_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_payment_invoices_pubkey ON payment_invoices(pubkey, created_at)`,
+  `CREATE TABLE IF NOT EXISTS content_hashes (
+    hash TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL,
+    pubkey TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
+  )`
+];
+var EVENT_INDEXES = [
+  `CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_events_kind_created_at ON events(kind, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_events_pubkey_created_at ON events(pubkey, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_events_pubkey_kind_created_at ON events(pubkey, kind, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_tags_name_value_event ON tags(tag_name, tag_value, event_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_tags_event_id ON tags(event_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_cache_multi_type_value_time ON event_tags_cache_multi(tag_type, tag_value, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_cache_multi_kind_type_value ON event_tags_cache_multi(kind, tag_type, tag_value, created_at DESC)`
+];
+var ADDRESS_INDEX = `CREATE INDEX IF NOT EXISTS idx_events_address ON events(pubkey, kind, tag_d) WHERE kind >= 30000 AND kind < 40000`;
+var CONTENT_HASH_INDEX = `CREATE INDEX IF NOT EXISTS idx_content_hashes_event_id ON content_hashes(event_id)`;
+var ARCHIVE_SCHEMA = [...ARCHIVE_TABLES, ...EVENT_INDEXES, ADDRESS_INDEX];
+var OBSOLETE_TABLES = ["event_tags_cache", "mv_follow_graph", "mv_recent_notes", "mv_timeline_cache"];
+var OBSOLETE_INDEXES = [
+  "idx_events_pubkey",
+  "idx_events_kind",
+  "idx_events_created_at_kind",
+  "idx_events_authors_kinds",
+  "idx_events_tag_p_created_at",
+  "idx_events_tag_e_created_at",
+  "idx_events_tag_a_created_at",
+  "idx_events_tag_t_created_at",
+  "idx_events_tag_d_created_at",
+  "idx_events_tag_r_created_at",
+  "idx_events_tag_L_created_at",
+  "idx_events_tag_s_created_at",
+  "idx_events_tag_u_created_at",
+  "idx_events_kind_tag_p",
+  "idx_events_kind_tag_e",
+  "idx_events_kind_tag_a",
+  "idx_events_kind_tag_t",
+  "idx_events_kind_tag_L",
+  "idx_events_kind_tag_s",
+  "idx_events_reply_to",
+  "idx_events_root_thread",
+  "idx_events_kind_created_at_covering",
+  "idx_events_pubkey_kind_created_at_covering",
+  "idx_events_created_at_covering",
+  "idx_events_kind_pubkey_created_at_covering",
+  "idx_tags_name_value",
+  "idx_tags_value",
+  "idx_tags_name_value_event_created",
+  "idx_cache_multi_event_id",
+  "idx_cache_multi_type_value_event",
+  "idx_content_hashes_pubkey",
+  "idx_content_hashes_created_at",
+  "idx_content_hashes_pubkey_created"
+];
+var databaseReady = null;
+var databaseRetryAt = 0;
+function ensureDatabase(env) {
+  if (!databaseReady || databaseRetryAt <= Date.now()) {
+    databaseRetryAt = Date.now() + 6e4;
+    databaseReady = initializeDatabase(env.RELAY_DATABASE).then(() => {
+      databaseReady = Promise.resolve();
+      databaseRetryAt = Infinity;
+    }, (error) => {
+      databaseRetryAt = Date.now() + 3e4;
+      throw error;
+    });
+  }
+  if (databaseRetryAt === Infinity)
+    return databaseReady;
+  return Promise.race([databaseReady, delay(6e4).then(() => {
+    throw new Error("Database initialization timed out");
+  })]);
+}
+__name(ensureDatabase, "ensureDatabase");
+async function readSetting(session, key) {
+  const row = await session.prepare("SELECT value FROM system_config WHERE key = ?").bind(key).first();
+  return row?.value ?? null;
+}
+__name(readSetting, "readSetting");
+async function writeSetting(session, key, value) {
+  await session.prepare("INSERT OR REPLACE INTO system_config (key, value) VALUES (?, ?)").bind(key, value).run();
+}
+__name(writeSetting, "writeSetting");
+async function claimTask(session, key, intervalSeconds) {
+  const now = unixTime();
+  const row = await session.prepare(`
+    INSERT INTO system_config (key, value) VALUES (?1, ?2)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    WHERE CAST(system_config.value AS INTEGER) <= ?3
+    RETURNING key
+  `).bind(key, String(now), now - intervalSeconds).first();
+  return row !== null;
+}
+__name(claimTask, "claimTask");
 async function initializeDatabase(db) {
-  const dropSession = db.withSession("first-primary");
-  try {
-    await dropSession.prepare(`
-      CREATE TABLE IF NOT EXISTS system_config (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL,
-        created_at INTEGER DEFAULT (strftime('%s', 'now'))
-      )
-    `).run();
-  } catch (_) {
-  }
-  const cleanupDone = await dropSession.prepare(
-    "SELECT value FROM system_config WHERE key = 'cleanup_v1' LIMIT 1"
-  ).first().catch(() => null);
-  if (!cleanupDone || cleanupDone.value !== "1") {
-    const dropIndexes = [
-      "idx_events_pubkey",
-      "idx_events_kind",
-      "idx_events_created_at_kind",
-      "idx_events_authors_kinds",
-      "idx_events_tag_p_created_at",
-      "idx_events_tag_e_created_at",
-      "idx_events_tag_a_created_at",
-      "idx_events_tag_t_created_at",
-      "idx_events_tag_d_created_at",
-      "idx_events_tag_r_created_at",
-      "idx_events_tag_L_created_at",
-      "idx_events_tag_s_created_at",
-      "idx_events_tag_u_created_at",
-      "idx_events_kind_tag_p",
-      "idx_events_kind_tag_e",
-      "idx_events_kind_tag_a",
-      "idx_events_kind_tag_t",
-      "idx_events_kind_tag_L",
-      "idx_events_kind_tag_s",
-      "idx_events_reply_to",
-      "idx_events_root_thread",
-      "idx_events_kind_created_at_covering",
-      "idx_events_pubkey_kind_created_at_covering",
-      "idx_events_created_at_covering",
-      "idx_events_kind_pubkey_created_at_covering",
-      "idx_tags_name_value",
-      "idx_tags_value",
-      "idx_tags_name_value_event_created"
-    ];
-    for (const idx of dropIndexes) {
-      await dropSession.prepare(`DROP INDEX IF EXISTS ${idx}`).run();
-    }
-    const dropTables = ["event_tags_cache", "mv_follow_graph", "mv_recent_notes", "mv_timeline_cache"];
-    for (const tbl of dropTables) {
-      await dropSession.prepare(`DROP TABLE IF EXISTS ${tbl}`).run();
-    }
-    await dropSession.prepare(
-      "INSERT OR REPLACE INTO system_config (key, value) VALUES ('cleanup_v1', '1')"
-    ).run();
-  }
-  try {
-    const initCheck = await dropSession.prepare(
-      "SELECT value FROM system_config WHERE key = 'db_initialized' LIMIT 1"
-    ).first().catch(() => null);
-    if (initCheck && initCheck.value === "1") {
-      console.log("Database already initialized");
-      return;
-    }
-  } catch (error) {
-    console.log("Database not initialized, creating schema...");
-  }
+  const marker = await readSetting(db.withSession("first-unconstrained"), "relay_schema").catch(() => null);
+  if (marker === SCHEMA_REVISION)
+    return;
   const session = db.withSession("first-primary");
+  await session.prepare(`
+    CREATE TABLE IF NOT EXISTS system_config (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      created_at INTEGER DEFAULT (strftime('%s', 'now'))
+    )
+  `).run();
+  for (let attempt = 0; !await claimTask(session, "schema_lock", 120); attempt++) {
+    if (await readSetting(session, "relay_schema") === SCHEMA_REVISION)
+      return;
+    if (attempt >= 20)
+      throw new Error("Database initialization is still running");
+    await delay(500);
+  }
+  if (await readSetting(session, "relay_schema") === SCHEMA_REVISION)
+    return;
   try {
-    await session.prepare(`
-      CREATE TABLE IF NOT EXISTS system_config (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL,
-        created_at INTEGER DEFAULT (strftime('%s', 'now'))
-      )
-    `).run();
-    const statements = [
-      `CREATE TABLE IF NOT EXISTS events (
-        id TEXT PRIMARY KEY,
-        pubkey TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        kind INTEGER NOT NULL,
-        tags TEXT NOT NULL,
-        content TEXT NOT NULL,
-        sig TEXT NOT NULL,
-        created_timestamp INTEGER DEFAULT (strftime('%s', 'now')),
-        tag_p TEXT,
-        tag_e TEXT,
-        tag_a TEXT,
-        tag_t TEXT,
-        tag_d TEXT,
-        tag_r TEXT,
-        tag_L TEXT,
-        tag_s TEXT,
-        tag_u TEXT,
-        reply_to_event_id TEXT,
-        root_event_id TEXT,
-        content_preview TEXT
-      )`,
-      `CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at DESC)`,
-      `CREATE INDEX IF NOT EXISTS idx_events_kind_created_at ON events(kind, created_at DESC)`,
-      `CREATE INDEX IF NOT EXISTS idx_events_pubkey_created_at ON events(pubkey, created_at DESC)`,
-      `CREATE INDEX IF NOT EXISTS idx_events_pubkey_kind_created_at ON events(pubkey, kind, created_at DESC)`,
-      `CREATE INDEX IF NOT EXISTS idx_events_kind_pubkey_created_at ON events(kind, pubkey, created_at DESC)`,
-      `CREATE TABLE IF NOT EXISTS tags (
-        event_id TEXT NOT NULL,
-        tag_name TEXT NOT NULL,
-        tag_value TEXT NOT NULL,
-        FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
-      )`,
-      `CREATE INDEX IF NOT EXISTS idx_tags_name_value_event ON tags(tag_name, tag_value, event_id)`,
-      `CREATE INDEX IF NOT EXISTS idx_tags_event_id ON tags(event_id)`,
-      `CREATE TABLE IF NOT EXISTS event_tags_cache_multi (
-        event_id TEXT NOT NULL,
-        pubkey TEXT NOT NULL,
-        kind INTEGER NOT NULL,
-        created_at INTEGER NOT NULL,
-        tag_type TEXT NOT NULL CHECK(tag_type IN ('p', 'e', 'a', 't', 'd', 'r', 'L', 's', 'u')),
-        tag_value TEXT NOT NULL,
-        PRIMARY KEY (event_id, tag_type, tag_value)
-      )`,
-      `CREATE INDEX IF NOT EXISTS idx_cache_multi_type_value_time ON event_tags_cache_multi(tag_type, tag_value, created_at DESC)`,
-      `CREATE INDEX IF NOT EXISTS idx_cache_multi_type_value_event ON event_tags_cache_multi(tag_type, tag_value, event_id)`,
-      `CREATE INDEX IF NOT EXISTS idx_cache_multi_kind_type_value ON event_tags_cache_multi(kind, tag_type, tag_value, created_at DESC)`,
-      `CREATE INDEX IF NOT EXISTS idx_cache_multi_event_id ON event_tags_cache_multi(event_id)`,
-      `CREATE TABLE IF NOT EXISTS paid_pubkeys (
-        pubkey TEXT PRIMARY KEY,
-        paid_at INTEGER NOT NULL,
-        amount_sats INTEGER,
-        created_timestamp INTEGER DEFAULT (strftime('%s', 'now'))
-      )`,
-      `CREATE TABLE IF NOT EXISTS content_hashes (
-        hash TEXT PRIMARY KEY,
-        event_id TEXT NOT NULL,
-        pubkey TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
-      )`,
-      `CREATE INDEX IF NOT EXISTS idx_content_hashes_pubkey ON content_hashes(pubkey)`,
-      `CREATE INDEX IF NOT EXISTS idx_content_hashes_created_at ON content_hashes(created_at DESC)`,
-      `CREATE INDEX IF NOT EXISTS idx_content_hashes_pubkey_created ON content_hashes(pubkey, created_at DESC)`
-    ];
-    for (const statement of statements) {
-      await session.prepare(statement).run();
+    await session.batch(DATABASE_TABLES.map((sql) => session.prepare(sql)));
+    const columns = await session.prepare("SELECT name FROM pragma_table_info(?)").bind("events").all();
+    if (!columns.results.some((column) => column.name === "tag_d")) {
+      await session.prepare("ALTER TABLE events ADD COLUMN tag_d TEXT").run();
     }
-    await session.prepare("PRAGMA foreign_keys = ON").run();
-    await session.prepare(
-      "INSERT OR REPLACE INTO system_config (key, value) VALUES ('db_initialized', '1')"
-    ).run();
-    const versionResult = await session.prepare(
-      "SELECT value FROM system_config WHERE key = 'schema_version'"
-    ).first();
-    const currentVersion = versionResult ? parseInt(versionResult.value) : 0;
-    if (currentVersion < 5) {
-      console.log("Migrating to schema version 5: adding and populating tag columns in events table...");
-      const v5Columns = ["tag_p", "tag_e", "tag_a", "tag_t", "tag_d", "tag_r"];
-      for (const col of v5Columns) {
-        try {
-          await session.prepare(`ALTER TABLE events ADD COLUMN ${col} TEXT`).run();
-        } catch (e) {
-          if (!e.message?.includes("duplicate column"))
-            throw e;
-        }
-      }
-      await session.prepare(`
-        UPDATE events
-        SET
-          tag_p = (SELECT tag_value FROM tags WHERE event_id = events.id AND tag_name = 'p' LIMIT 1),
-          tag_e = (SELECT tag_value FROM tags WHERE event_id = events.id AND tag_name = 'e' LIMIT 1),
-          tag_a = (SELECT tag_value FROM tags WHERE event_id = events.id AND tag_name = 'a' LIMIT 1),
-          tag_t = (SELECT tag_value FROM tags WHERE event_id = events.id AND tag_name = 't' LIMIT 1),
-          tag_d = (SELECT tag_value FROM tags WHERE event_id = events.id AND tag_name = 'd' LIMIT 1),
-          tag_r = (SELECT tag_value FROM tags WHERE event_id = events.id AND tag_name = 'r' LIMIT 1)
-        WHERE EXISTS (
-          SELECT 1 FROM tags t
-          WHERE t.event_id = events.id
-          AND t.tag_name IN ('p', 'e', 'a', 't', 'd', 'r')
-        )
+    for (const sql of [...EVENT_INDEXES, CONTENT_HASH_INDEX])
+      await session.prepare(sql).run();
+    for (const sql of [...OBSOLETE_TABLES.map((name) => `DROP TABLE IF EXISTS ${name}`), ...OBSOLETE_INDEXES.map((name) => `DROP INDEX IF EXISTS ${name}`)]) {
+      await session.prepare(sql).run().catch((error) => console.error(`${sql} failed:`, error));
+    }
+    for (let changes = 1; changes > 0; ) {
+      const result = await session.prepare(`
+        UPDATE events SET tag_d = COALESCE((SELECT tag_value FROM tags WHERE event_id = events.id AND tag_name = 'd' LIMIT 1), '')
+        WHERE rowid IN (SELECT rowid FROM events INDEXED BY idx_events_kind_created_at WHERE kind >= 30000 AND kind < 40000 AND tag_d IS NULL LIMIT 5000)
       `).run();
-      console.log("Schema v5 migration completed");
+      changes = result.meta.changes;
     }
-    if (currentVersion < 6) {
-      console.log("Migrating to schema version 6: adding L/s/u tags and thread metadata...");
-      const v6Columns = ["tag_L", "tag_s", "tag_u", "reply_to_event_id", "root_event_id", "content_preview"];
-      for (const col of v6Columns) {
-        try {
-          await session.prepare(`ALTER TABLE events ADD COLUMN ${col} TEXT`).run();
-        } catch (e) {
-          if (!e.message?.includes("duplicate column"))
-            throw e;
-        }
-      }
-      await session.prepare(`
-        UPDATE events
-        SET
-          tag_L = (SELECT tag_value FROM tags WHERE event_id = events.id AND tag_name = 'L' LIMIT 1),
-          tag_s = (SELECT tag_value FROM tags WHERE event_id = events.id AND tag_name = 's' LIMIT 1),
-          tag_u = (SELECT tag_value FROM tags WHERE event_id = events.id AND tag_name = 'u' LIMIT 1),
-          reply_to_event_id = (SELECT tag_value FROM tags WHERE event_id = events.id AND tag_name = 'e' LIMIT 1),
-          root_event_id = (
-            SELECT tag_value FROM tags
-            WHERE event_id = events.id AND tag_name = 'e'
-            AND EXISTS (
-              SELECT 1 FROM tags t2
-              WHERE t2.event_id = events.id AND t2.tag_name = 'e'
-              HAVING COUNT(*) > 1
-            )
-            ORDER BY ROWID DESC LIMIT 1
-          ),
-          content_preview = SUBSTR(content, 1, 100)
-        WHERE EXISTS (
-          SELECT 1 FROM tags t
-          WHERE t.event_id = events.id
-          AND t.tag_name IN ('L', 's', 'u', 'e')
-        ) OR LENGTH(content) > 0
-      `).run();
-      console.log("Schema v6 migration completed");
-    }
-    await session.prepare(
-      "INSERT OR REPLACE INTO system_config (key, value) VALUES ('schema_version', '6')"
-    ).run();
-    await session.prepare(`
-      INSERT OR IGNORE INTO event_tags_cache_multi (event_id, pubkey, kind, created_at, tag_type, tag_value)
-      SELECT
-        e.id,
-        e.pubkey,
-        e.kind,
-        e.created_at,
-        t.tag_name,
-        t.tag_value
-      FROM events e
-      INNER JOIN tags t ON e.id = t.event_id
-      WHERE t.tag_name IN ('p', 'e', 'a', 't', 'd', 'r', 'L', 's', 'u')
-    `).run();
-    await session.prepare("ANALYZE events").run();
-    await session.prepare("ANALYZE tags").run();
-    await session.prepare("ANALYZE event_tags_cache_multi").run();
-    console.log("Database initialization completed!");
-  } catch (error) {
-    console.error("Failed to initialize database:", error);
-    throw error;
+    await backfillIndexedTags(session);
+    await session.batch([
+      session.prepare(`INSERT OR REPLACE INTO system_config (key, value) VALUES ('cleanup_v1', '1'), ('db_initialized', '1'), ('schema_version', '6')`),
+      session.prepare(`INSERT OR REPLACE INTO system_config (key, value) VALUES ('relay_schema', ?)`).bind(SCHEMA_REVISION)
+    ]);
+    await session.prepare(ADDRESS_INDEX).run().catch((error) => console.error("Address index creation failed:", error));
+    await session.prepare("PRAGMA optimize").run().catch(() => void 0);
+  } finally {
+    await session.prepare(`DELETE FROM system_config WHERE key = 'schema_lock'`).run().catch(() => void 0);
   }
 }
 __name(initializeDatabase, "initializeDatabase");
-async function verifyEventSignature(event) {
+async function backfillIndexedTags(session) {
+  const progress = await readSetting(session, "tag_backfill");
+  if (progress === null) {
+    const indexed = await session.prepare("SELECT 1 FROM event_tags_cache_multi LIMIT 1").first();
+    if (indexed)
+      return;
+  }
+  const last = await session.prepare("SELECT MAX(rowid) AS id FROM tags").first();
+  const step = 2e4;
+  for (let start = Number(progress ?? 0); start < (last?.id ?? 0); start += step) {
+    await session.batch([
+      session.prepare(`
+        INSERT OR IGNORE INTO event_tags_cache_multi (event_id, pubkey, kind, created_at, tag_type, tag_value)
+        SELECT e.id, e.pubkey, e.kind, e.created_at, t.tag_name, t.tag_value
+        FROM tags t CROSS JOIN events e ON e.id = t.event_id
+        WHERE t.rowid > ? AND t.rowid <= ? AND t.tag_name IN (${quoteList(INDEXED_TAGS)}) AND LENGTH(t.tag_value) <= ${MAX_TAG_VALUE_LENGTH}
+      `).bind(start, start + step),
+      session.prepare(`INSERT OR REPLACE INTO system_config (key, value) VALUES ('tag_backfill', ?)`).bind(String(start + step)),
+      session.prepare(`INSERT OR REPLACE INTO system_config (key, value) VALUES ('schema_lock', ?)`).bind(String(unixTime()))
+    ]);
+  }
+  await session.prepare(`DELETE FROM system_config WHERE key = 'tag_backfill'`).run();
+}
+__name(backfillIndexedTags, "backfillIndexedTags");
+function parseEvent(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return "invalid: event object required";
+  const { id, pubkey, created_at, kind, tags, content, sig } = value;
+  if (typeof id !== "string" || !HEX_64.test(id))
+    return "invalid: id must be 64 lowercase hex characters";
+  if (typeof pubkey !== "string" || !HEX_64.test(pubkey))
+    return "invalid: pubkey must be 64 lowercase hex characters";
+  if (typeof sig !== "string" || !HEX_128.test(sig))
+    return "invalid: sig must be 128 lowercase hex characters";
+  if (!Number.isSafeInteger(created_at) || created_at < 0)
+    return "invalid: created_at must be a unix timestamp in seconds";
+  if (!Number.isInteger(kind) || kind < 0 || kind > 65535)
+    return "invalid: kind must be an integer between 0 and 65535";
+  if (typeof content !== "string")
+    return "invalid: content must be a string";
+  if (!Array.isArray(tags))
+    return "invalid: tags must be an array";
+  if (tags.length > LIMITS2.eventTags)
+    return `invalid: too many tags (max ${LIMITS2.eventTags})`;
+  if (content.length > LIMITS2.contentLength)
+    return `invalid: content is too long (max ${LIMITS2.contentLength})`;
+  if (UNSTORABLE_TEXT.test(content))
+    return "invalid: content contains unsupported characters";
+  for (const tag of tags) {
+    if (!Array.isArray(tag))
+      return "invalid: tags must be arrays of strings";
+    for (const item of tag) {
+      if (typeof item !== "string")
+        return "invalid: tags must be arrays of strings";
+      if (UNSTORABLE_TEXT.test(item))
+        return "invalid: tags contain unsupported characters";
+    }
+  }
+  return { id, pubkey, created_at, kind, tags, content, sig };
+}
+__name(parseEvent, "parseEvent");
+async function verifyEvent(event) {
+  const serialized = JSON.stringify([0, event.pubkey, event.created_at, event.kind, event.tags, event.content]);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(serialized)));
+  if (bytesToHex2(digest) !== event.id)
+    return false;
   try {
-    const signatureBytes = hexToBytes2(event.sig);
-    const serializedEventData = serializeEventForSigning(event);
-    const messageHashBuffer = await crypto.subtle.digest(
-      "SHA-256",
-      new TextEncoder().encode(serializedEventData)
-    );
-    const messageHash = new Uint8Array(messageHashBuffer);
-    const publicKeyBytes = hexToBytes2(event.pubkey);
-    return schnorr.verify(signatureBytes, messageHash, publicKeyBytes);
-  } catch (error) {
-    console.error("Error verifying event signature:", error);
+    return schnorr.verify(hexToBytes2(event.sig), digest, hexToBytes2(event.pubkey));
+  } catch {
     return false;
   }
 }
-__name(verifyEventSignature, "verifyEventSignature");
-function serializeEventForSigning(event) {
-  return JSON.stringify([
-    0,
-    event.pubkey,
-    event.created_at,
-    event.kind,
-    event.tags,
-    event.content
-  ]);
+__name(verifyEvent, "verifyEvent");
+function countLeadingZeroBits(id) {
+  let bits = 0;
+  for (const digit of id) {
+    const value = parseInt(digit, 16);
+    bits += value === 0 ? 4 : Math.clz32(value) - 28;
+    if (value !== 0)
+      break;
+  }
+  return bits;
 }
-__name(serializeEventForSigning, "serializeEventForSigning");
+__name(countLeadingZeroBits, "countLeadingZeroBits");
 function hexToBytes2(hexString) {
-  if (hexString.length % 2 !== 0)
-    throw new Error("Invalid hex string");
   const bytes = new Uint8Array(hexString.length / 2);
   for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hexString.substr(i * 2, 2), 16);
+    bytes[i] = parseInt(hexString.substring(i * 2, i * 2 + 2), 16);
   }
   return bytes;
 }
 __name(hexToBytes2, "hexToBytes");
 function bytesToHex2(bytes) {
-  return Array.from(bytes).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  let hex = "";
+  for (const byte of bytes)
+    hex += byte.toString(16).padStart(2, "0");
+  return hex;
 }
 __name(bytesToHex2, "bytesToHex");
 async function hashContent(event) {
+  if (!enableAntiSpam2 || !antiSpamKinds2.has(event.kind))
+    return void 0;
   const contentToHash = enableGlobalDuplicateCheck2 ? JSON.stringify({ kind: event.kind, tags: event.tags, content: event.content }) : JSON.stringify({ pubkey: event.pubkey, kind: event.kind, tags: event.tags, content: event.content });
-  const buffer = new TextEncoder().encode(contentToHash);
-  const hashBuffer = await crypto.subtle.digest("SHA-256", buffer);
-  return bytesToHex2(new Uint8Array(hashBuffer));
+  return bytesToHex2(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(contentToHash))));
 }
 __name(hashContent, "hashContent");
-function shouldCheckForDuplicates(kind) {
-  return enableAntiSpam2 && antiSpamKinds2.has(kind);
-}
-__name(shouldCheckForDuplicates, "shouldCheckForDuplicates");
-async function hasPaidForRelay(pubkey, env) {
-  if (!PAY_TO_RELAY_ENABLED2)
-    return true;
-  try {
-    const session = env.RELAY_DATABASE.withSession("first-unconstrained");
-    const result = await session.prepare(
-      "SELECT pubkey FROM paid_pubkeys WHERE pubkey = ? LIMIT 1"
-    ).bind(pubkey).first();
-    return result !== null;
-  } catch (error) {
-    console.error(`Error checking paid status for ${pubkey}:`, error);
-    return null;
-  }
+async function hasPaidForRelay(pubkeys, env) {
+  const session = env.RELAY_DATABASE.withSession("first-unconstrained");
+  const result = await session.prepare(
+    "SELECT pubkey FROM paid_pubkeys WHERE pubkey IN (SELECT value FROM json_each(?))"
+  ).bind(JSON.stringify(pubkeys)).all();
+  return new Set(result.results.map((row) => row.pubkey));
 }
 __name(hasPaidForRelay, "hasPaidForRelay");
-async function savePaidPubkey(pubkey, env) {
-  try {
-    const session = env.RELAY_DATABASE.withSession("first-primary");
-    await session.prepare(`
-      INSERT INTO paid_pubkeys (pubkey, paid_at, amount_sats)
-      VALUES (?, ?, ?)
-      ON CONFLICT(pubkey) DO UPDATE SET
-        paid_at = excluded.paid_at,
-        amount_sats = excluded.amount_sats
-    `).bind(pubkey, Math.floor(Date.now() / 1e3), RELAY_ACCESS_PRICE_SATS2).run();
-    return true;
-  } catch (error) {
-    console.error(`Error saving paid pubkey ${pubkey}:`, error);
-    return false;
-  }
+async function savePaidPubkey(pubkey, amountSats, env) {
+  const session = env.RELAY_DATABASE.withSession("first-primary");
+  await session.prepare(`
+    INSERT INTO paid_pubkeys (pubkey, paid_at, amount_sats)
+    VALUES (?, ?, ?)
+    ON CONFLICT(pubkey) DO UPDATE SET
+      paid_at = excluded.paid_at,
+      amount_sats = excluded.amount_sats
+  `).bind(pubkey, unixTime(), amountSats).run();
 }
 __name(savePaidPubkey, "savePaidPubkey");
-function fetchEventFromFallbackRelay(pubkey) {
-  return new Promise((resolve, reject) => {
-    const fallbackRelayUrl = "wss://relay.primal.net";
-    const ws = new WebSocket(fallbackRelayUrl);
-    let hasClosed = false;
-    const closeWebSocket = /* @__PURE__ */ __name((subscriptionId) => {
-      if (!hasClosed && ws.readyState === WebSocket.OPEN) {
-        if (subscriptionId) {
-          ws.send(JSON.stringify(["CLOSE", subscriptionId]));
-        }
-        ws.close();
-        hasClosed = true;
-        console.log("WebSocket connection to fallback relay closed");
-      }
-    }, "closeWebSocket");
-    ws.addEventListener("open", () => {
-      console.log("WebSocket connection to fallback relay opened.");
-      const subscriptionId = Math.random().toString(36).substr(2, 9);
-      const filters = {
-        kinds: [0],
-        authors: [pubkey],
-        limit: 1
-      };
-      const reqMessage = JSON.stringify(["REQ", subscriptionId, filters]);
-      ws.send(reqMessage);
+var BECH32_ALPHABET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+function decodeBech32(value, prefix) {
+  const text = value.trim().toLowerCase();
+  if (!text.startsWith(`${prefix}1`))
+    return null;
+  const words = Array.from(text.slice(prefix.length + 1), (char) => BECH32_ALPHABET.indexOf(char));
+  if (words.length < 7 || words.includes(-1))
+    return null;
+  const expanded = [...Array.from(prefix, (char) => char.charCodeAt(0) >> 5), 0, ...Array.from(prefix, (char) => char.charCodeAt(0) & 31), ...words];
+  let checksum = 1;
+  for (const word of expanded) {
+    const top = checksum >>> 25;
+    checksum = (checksum & 33554431) << 5 ^ word;
+    [996825010, 642813549, 513874426, 1027748829, 705979059].forEach((generator, i) => {
+      if (top >> i & 1)
+        checksum ^= generator;
     });
-    ws.addEventListener("message", (event) => {
-      try {
-        const message = JSON.parse(event.data);
-        if (message[0] === "EVENT" && message[1]) {
-          const eventData = message[2];
-          if (eventData.kind === 0 && eventData.pubkey === pubkey) {
-            console.log("Received kind 0 event from fallback relay.");
-            closeWebSocket(message[1]);
-            resolve(eventData);
-          }
-        } else if (message[0] === "EOSE") {
-          console.log("EOSE received from fallback relay, no kind 0 event found.");
-          closeWebSocket(message[1]);
-          resolve(null);
-        }
-      } catch (error) {
-        console.error(`Error processing fallback relay event for pubkey ${pubkey}: ${error}`);
-        reject(error);
-      }
-    });
-    ws.addEventListener("error", (error) => {
-      console.error(`WebSocket error with fallback relay:`, error);
-      ws.close();
-      hasClosed = true;
-      reject(error);
-    });
-    ws.addEventListener("close", () => {
-      hasClosed = true;
-      console.log("Fallback relay WebSocket connection closed.");
-    });
-    setTimeout(() => {
-      if (!hasClosed) {
-        console.log("Timeout reached. Closing WebSocket connection to fallback relay.");
-        closeWebSocket(null);
-        reject(new Error(`No response from fallback relay for pubkey ${pubkey}`));
-      }
-    }, 5e3);
-  });
+  }
+  if (checksum !== 1)
+    return null;
+  const bytes = [];
+  let buffer = 0;
+  let bits = 0;
+  for (const word of words.slice(0, -6)) {
+    buffer = (buffer << 5 | word) & 4095;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push(buffer >> bits & 255);
+    }
+  }
+  return new Uint8Array(bytes);
 }
-__name(fetchEventFromFallbackRelay, "fetchEventFromFallbackRelay");
-async function fetchKind0EventForPubkey(pubkey, env) {
-  try {
-    const filters = [{ kinds: [0], authors: [pubkey], limit: 1 }];
-    const result = await queryEvents(filters, "first-unconstrained", env);
-    if (result.events && result.events.length > 0) {
-      return result.events[0];
+__name(decodeBech32, "decodeBech32");
+function operatorPubkey() {
+  const decoded = decodeBech32(relayNpub2, "npub");
+  return decoded?.length === 32 ? bytesToHex2(decoded) : relayInfo2.pubkey;
+}
+__name(operatorPubkey, "operatorPubkey");
+function invoiceMillisats(invoice) {
+  const match = /^ln(?:bcrt|bc|tbs|tb)(\d+)([munp]?)1/.exec(invoice.toLowerCase());
+  if (!match)
+    return 0;
+  const unit = { "": 1e11, m: 1e8, u: 1e5, n: 100, p: 0.1 }[match[2]] ?? 0;
+  return Math.floor(Number(match[1]) * unit);
+}
+__name(invoiceMillisats, "invoiceMillisats");
+async function fetchFromRelays(relays, filters, timeoutMs = 4e3) {
+  const found = /* @__PURE__ */ new Map();
+  await Promise.all(relays.map((relay) => new Promise((resolve) => {
+    let socket;
+    const finish = /* @__PURE__ */ __name(() => {
+      clearTimeout(timer);
+      try {
+        socket?.close();
+      } catch {
+      }
+      resolve();
+    }, "finish");
+    const timer = setTimeout(finish, timeoutMs);
+    try {
+      socket = new WebSocket(relay);
+    } catch {
+      return finish();
     }
-    console.log(`No kind 0 event found locally, trying fallback relay: wss://relay.primal.net`);
-    const fallbackEvent = await fetchEventFromFallbackRelay(pubkey);
-    if (fallbackEvent) {
-      return fallbackEvent;
+    socket.addEventListener("open", () => socket.send(JSON.stringify(["REQ", "lookup", ...filters])));
+    socket.addEventListener("message", (message) => {
+      try {
+        const data = JSON.parse(String(message.data));
+        if (data[0] === "EOSE" || data[0] === "CLOSED")
+          return finish();
+        if (data[0] !== "EVENT" || found.size >= 2e3)
+          return;
+        const event = parseEvent(data[2]);
+        if (typeof event !== "string")
+          found.set(`${event.id}:${event.sig}`, event);
+      } catch {
+      }
+    });
+    socket.addEventListener("error", finish);
+    socket.addEventListener("close", finish);
+  })));
+  return Array.from(found.values());
+}
+__name(fetchFromRelays, "fetchFromRelays");
+async function fetchProfile(pubkey, relays, env) {
+  const filter = { kinds: [0], authors: [pubkey], tags: [], limit: 1 };
+  const [[local]] = await queryDatabase([[filter]], env).then((results) => results[0].events);
+  const candidates = local ? [JSON.parse(local.json)] : await fetchFromRelays(relays, [{ kinds: [0], authors: [pubkey], limit: 1 }]);
+  candidates.sort((a, b) => b.created_at - a.created_at);
+  for (const event of candidates) {
+    if (event.kind !== 0 || event.pubkey !== pubkey || !await verifyEvent(event))
+      continue;
+    try {
+      const profile = JSON.parse(event.content);
+      return typeof profile === "object" ? profile : null;
+    } catch {
+      return null;
     }
-  } catch (error) {
-    console.error(`Error fetching kind 0 event for pubkey ${pubkey}: ${error}`);
   }
   return null;
 }
-__name(fetchKind0EventForPubkey, "fetchKind0EventForPubkey");
-async function validateNIP05FromKind0(pubkey, env) {
+__name(fetchProfile, "fetchProfile");
+var DOMAIN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/;
+function parseInternetIdentifier(value) {
+  if (typeof value !== "string")
+    return null;
+  const parts = value.trim().toLowerCase().split("@");
+  if (parts.length > 2)
+    return null;
+  const [name, domain] = parts.length === 2 ? parts : ["_", parts[0]];
+  return /^[a-z0-9._+-]{1,64}$/.test(name) && DOMAIN.test(domain) ? { name, domain } : null;
+}
+__name(parseInternetIdentifier, "parseInternetIdentifier");
+async function fetchJson(url, redirect = "manual", maxBytes = 1024 * 1024) {
+  const response = await fetch(url, { redirect, signal: AbortSignal.timeout(8e3), headers: { Accept: "application/json" } });
+  if (!response.ok || !response.body || Number(response.headers.get("Content-Length") ?? 0) > maxBytes) {
+    await response.body?.cancel();
+    return null;
+  }
+  const decoder = new TextDecoder();
+  const reader = response.body.getReader();
+  let text = "";
+  for (let size = 0; ; ) {
+    const { done, value } = await reader.read();
+    if (done)
+      break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      return null;
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return JSON.parse(text + decoder.decode());
+}
+__name(fetchJson, "fetchJson");
+var zapProvider = null;
+async function getZapProvider(env) {
+  if (zapProvider && zapProvider.expires > Date.now())
+    return zapProvider.details;
+  const profile = await fetchProfile(operatorPubkey(), zapRelays2, env);
+  const address = parseInternetIdentifier(profile?.lud16);
+  const lnurl = typeof profile?.lud06 === "string" ? decodeBech32(profile.lud06, "lnurl") : null;
+  const url = address ? `https://${address.domain}/.well-known/lnurlp/${encodeURIComponent(address.name)}` : lnurl ? new TextDecoder().decode(lnurl) : "";
+  const provider = url.startsWith("https://") ? await fetchJson(url, "follow") : null;
+  if (!provider?.allowsNostr || !HEX_64.test(String(provider.nostrPubkey)) || !String(provider.callback).startsWith("https://")) {
+    throw new Error("Zap provider for the relay operator could not be resolved");
+  }
+  zapProvider = { details: { callback: provider.callback, pubkey: provider.nostrPubkey }, expires: Date.now() + 6e5 };
+  return zapProvider.details;
+}
+__name(getZapProvider, "getZapProvider");
+var tagValues = /* @__PURE__ */ __name((event, name) => event.tags.filter((tag) => tag[0] === name).map((tag) => tag[1]), "tagValues");
+async function parseZapRequest(value, millisats) {
+  if (!value || value.length > 8192)
+    return null;
+  let event;
   try {
-    const metadataEvent = await fetchKind0EventForPubkey(pubkey, env);
-    if (!metadataEvent) {
-      console.error(`No kind 0 metadata event found for pubkey: ${pubkey}`);
-      return false;
-    }
-    const metadata = JSON.parse(metadataEvent.content);
-    const nip05Address = metadata.nip05;
-    if (!nip05Address) {
-      console.error(`No NIP-05 address found in kind 0 for pubkey: ${pubkey}`);
-      return false;
-    }
-    const isValid = await validateNIP05(nip05Address, pubkey);
-    return isValid;
-  } catch (error) {
-    console.error(`Error validating NIP-05 for pubkey ${pubkey}: ${error}`);
-    return false;
+    event = parseEvent(JSON.parse(value));
+  } catch {
+    return null;
   }
+  if (typeof event === "string" || event.kind !== 9734 || Math.abs(event.created_at - unixTime()) > 600)
+    return null;
+  if (tagValues(event, "p").join() !== operatorPubkey() || tagValues(event, "amount").join() !== String(millisats))
+    return null;
+  return await verifyEvent(event) ? event : null;
 }
-__name(validateNIP05FromKind0, "validateNIP05FromKind0");
-async function validateNIP05(nip05Address, pubkey) {
-  try {
-    const [name, domain] = nip05Address.split("@");
-    if (!domain) {
-      throw new Error(`Invalid NIP-05 address format: ${nip05Address}`);
-    }
-    if (blockedNip05Domains2.has(domain)) {
-      console.error(`NIP-05 domain is blocked: ${domain}`);
-      return false;
-    }
-    if (allowedNip05Domains2.size > 0 && !allowedNip05Domains2.has(domain)) {
-      console.error(`NIP-05 domain is not allowed: ${domain}`);
-      return false;
-    }
-    const url = `https://${domain}/.well-known/nostr.json?name=${name}`;
-    const response = await fetch(url);
-    if (!response.ok) {
-      console.error(`Failed to fetch NIP-05 data from ${url}: ${response.statusText}`);
-      return false;
-    }
-    const nip05Data = await response.json();
-    if (!nip05Data.names || !nip05Data.names[name]) {
-      console.error(`NIP-05 data does not contain a matching public key for ${name}`);
-      return false;
-    }
-    const nip05Pubkey = nip05Data.names[name];
-    return nip05Pubkey === pubkey;
-  } catch (error) {
-    console.error(`Error validating NIP-05 address: ${error}`);
-    return false;
-  }
-}
-__name(validateNIP05, "validateNIP05");
-function calculateQueryComplexity(filter) {
-  let complexity = 0;
-  complexity += (filter.ids?.length || 0) * 1;
-  complexity += (filter.authors?.length || 0) * 2;
-  complexity += (filter.kinds?.length || 0) * 5;
-  for (const [key, values] of Object.entries(filter)) {
-    if (key.startsWith("#") && Array.isArray(values)) {
-      complexity += values.length * 10;
-    }
-  }
-  if (!filter.since && !filter.until) {
-    complexity *= 2;
-  }
-  if ((filter.limit || 0) > 1e3) {
-    complexity *= 1.5;
-  }
-  return complexity;
-}
-__name(calculateQueryComplexity, "calculateQueryComplexity");
-async function processEvent(event, sessionId, env) {
-  try {
-    if (event.kind !== 1059 && checkValidNip052 && event.kind !== 0) {
-      const isValidNIP05 = await validateNIP05FromKind0(event.pubkey, env);
-      if (!isValidNIP05) {
-        console.error(`Event denied. NIP-05 validation failed for pubkey ${event.pubkey}.`);
-        return { success: false, message: "invalid: NIP-05 validation failed" };
-      }
-    }
-    if (event.kind === 5) {
-      return await processDeletionEvent(event, env);
-    }
-    if (event.kind >= 2e4 && event.kind < 3e4) {
-      return { success: true, message: "Ephemeral event broadcast" };
-    }
-    return await saveEventToDatabase(event, env);
-  } catch (error) {
-    console.error(`Error processing event: ${error.message}`);
-    return { success: false, message: `error: ${error.message}` };
-  }
-}
-__name(processEvent, "processEvent");
-async function saveEventToDatabase(event, env) {
-  try {
-    const cache = caches.default;
-    const cacheKey = new Request(`https://event-cache/${event.id}`);
-    const cached = await cache.match(cacheKey);
-    if (cached) {
-      return { success: false, message: "duplicate: event already exists" };
-    }
-    const session = env.RELAY_DATABASE.withSession("first-primary");
-    const existingEvent = await session.prepare("SELECT id FROM events WHERE id = ? LIMIT 1").bind(event.id).first();
-    if (existingEvent) {
-      return { success: false, message: "duplicate: event already exists", bookmark: session.getBookmark() ?? void 0 };
-    }
-    const isReplaceable = event.kind === 0 || event.kind === 3 || event.kind >= 1e4 && event.kind < 2e4;
-    if (isReplaceable) {
-      const existing = await session.prepare(
-        "SELECT id, created_at FROM events WHERE kind = ? AND pubkey = ? LIMIT 1"
-      ).bind(event.kind, event.pubkey).first();
-      if (existing) {
-        if (event.created_at <= existing.created_at) {
-          return { success: false, message: "duplicate: a newer or equal replaceable event already exists", bookmark: session.getBookmark() ?? void 0 };
-        }
-        const oldId = existing.id;
-        await session.batch([
-          session.prepare("DELETE FROM tags WHERE event_id = ?").bind(oldId),
-          session.prepare("DELETE FROM content_hashes WHERE event_id = ?").bind(oldId),
-          session.prepare("DELETE FROM event_tags_cache_multi WHERE event_id = ?").bind(oldId),
-          session.prepare("DELETE FROM events WHERE id = ?").bind(oldId)
-        ]);
-        console.log(`Replaced older event ${oldId} with newer event ${event.id} (kind ${event.kind})`);
-      }
-    }
-    const isParameterizedReplaceable = event.kind >= 3e4 && event.kind < 4e4;
-    if (isParameterizedReplaceable) {
-      const dTag = event.tags.find((t) => t[0] === "d")?.[1] || "";
-      const existing = await session.prepare(
-        "SELECT id, created_at FROM events WHERE kind = ? AND pubkey = ? AND tag_d = ? LIMIT 1"
-      ).bind(event.kind, event.pubkey, dTag).first();
-      if (existing) {
-        if (event.created_at <= existing.created_at) {
-          return { success: false, message: "duplicate: a newer or equal parameterized replaceable event already exists", bookmark: session.getBookmark() ?? void 0 };
-        }
-        const oldId = existing.id;
-        await session.batch([
-          session.prepare("DELETE FROM tags WHERE event_id = ?").bind(oldId),
-          session.prepare("DELETE FROM content_hashes WHERE event_id = ?").bind(oldId),
-          session.prepare("DELETE FROM event_tags_cache_multi WHERE event_id = ?").bind(oldId),
-          session.prepare("DELETE FROM events WHERE id = ?").bind(oldId)
-        ]);
-        console.log(`Replaced older parameterized event ${oldId} with newer event ${event.id} (kind ${event.kind}, d=${dTag})`);
-      }
-    }
-    let contentHash = null;
-    if (shouldCheckForDuplicates(event.kind)) {
-      contentHash = await hashContent(event);
-      const duplicateContent = enableGlobalDuplicateCheck2 ? await session.prepare("SELECT event_id FROM content_hashes WHERE hash = ? LIMIT 1").bind(contentHash).first() : await session.prepare("SELECT event_id FROM content_hashes WHERE hash = ? AND pubkey = ? LIMIT 1").bind(contentHash, event.pubkey).first();
-      if (duplicateContent) {
-        return { success: false, message: "duplicate: content already exists", bookmark: session.getBookmark() ?? void 0 };
-      }
-    }
-    const tagInserts = [];
-    let tagP = null;
-    let tagE = null;
-    let tagA = null;
-    let tagT = null;
-    let tagD = null;
-    let tagR = null;
-    let tagL = null;
-    let tagS = null;
-    let tagU = null;
-    for (const tag of event.tags) {
-      if (tag[0]) {
-        tagInserts.push({
-          name: tag[0],
-          value: tag[1] || ""
-        });
-        if (tag[0] === "p" && !tagP)
-          tagP = tag[1];
-        if (tag[0] === "e" && !tagE)
-          tagE = tag[1];
-        if (tag[0] === "a" && !tagA)
-          tagA = tag[1];
-        if (tag[0] === "t" && !tagT)
-          tagT = tag[1];
-        if (tag[0] === "d" && !tagD)
-          tagD = tag[1];
-        if (tag[0] === "r" && !tagR)
-          tagR = tag[1];
-        if (tag[0] === "L" && !tagL)
-          tagL = tag[1];
-        if (tag[0] === "s" && !tagS)
-          tagS = tag[1];
-        if (tag[0] === "u" && !tagU)
-          tagU = tag[1];
-      }
-    }
-    const eTags = tagInserts.filter((t) => t.name === "e").map((t) => t.value);
-    const replyToEventId = eTags.length > 0 ? eTags[0] : null;
-    const rootEventId = eTags.length > 1 ? eTags[eTags.length - 1] : null;
-    const contentPreview = event.content.substring(0, 100);
-    const insertResult = await session.prepare(`
-      INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, tag_p, tag_e, tag_a, tag_t, tag_d, tag_r, tag_L, tag_s, tag_u, reply_to_event_id, root_event_id, content_preview)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO NOTHING
-    `).bind(
-      event.id,
-      event.pubkey,
-      event.created_at,
-      event.kind,
-      JSON.stringify(event.tags),
-      event.content,
-      event.sig,
-      tagP,
-      tagE,
-      tagA,
-      tagT,
-      tagD,
-      tagR,
-      tagL,
-      tagS,
-      tagU,
-      replyToEventId,
-      rootEventId,
-      contentPreview
-    ).run();
-    if (insertResult.meta.changes === 0) {
-      console.log(`Event ${event.id} already exists in database (race condition duplicate)`);
-      return { success: false, message: "duplicate: event already exists", bookmark: session.getBookmark() ?? void 0 };
-    }
-    const postInsertBatch = [];
-    for (const t of tagInserts) {
-      postInsertBatch.push(
-        session.prepare("INSERT INTO tags (event_id, tag_name, tag_value) VALUES (?, ?, ?)").bind(event.id, t.name, t.value)
-      );
-    }
-    const cacheableTags = tagInserts.filter((t) => ["p", "e", "a", "t", "d", "r", "L", "s", "u"].includes(t.name));
-    for (const t of cacheableTags) {
-      postInsertBatch.push(
-        session.prepare(`
-          INSERT OR IGNORE INTO event_tags_cache_multi (event_id, pubkey, kind, created_at, tag_type, tag_value)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).bind(event.id, event.pubkey, event.kind, event.created_at, t.name, t.value)
-      );
-    }
-    if (contentHash) {
-      postInsertBatch.push(
-        session.prepare(`
-          INSERT INTO content_hashes (hash, event_id, pubkey, created_at)
-          VALUES (?, ?, ?, ?)
-          ON CONFLICT(hash) DO NOTHING
-        `).bind(contentHash, event.id, event.pubkey, event.created_at)
-      );
-    }
-    for (let i = 0; i < postInsertBatch.length; i += 100) {
-      await session.batch(postInsertBatch.slice(i, i + 100));
-    }
-    await cache.put(cacheKey, new Response("cached", {
-      headers: {
-        "Cache-Control": "max-age=3600"
-      }
-    }));
-    console.log(`Event ${event.id} saved directly to database`);
-    return { success: true, message: "Event saved successfully", bookmark: session.getBookmark() ?? void 0 };
-  } catch (error) {
-    console.error(`Error saving event to database: ${error.message}`);
-    console.error(`Event details: ID=${event.id}, Kind=${event.kind}, Tags count=${event.tags.length}`);
-    return { success: false, message: `error: ${error.message}` };
-  }
-}
-__name(saveEventToDatabase, "saveEventToDatabase");
-async function processDeletionEvent(event, env) {
-  console.log(`Processing deletion event ${event.id}`);
-  const deletedEventIds = event.tags.filter((tag) => tag[0] === "e").map((tag) => tag[1]);
+__name(parseZapRequest, "parseZapRequest");
+async function createInvoice(url, env) {
+  const millisats = RELAY_ACCESS_PRICE_SATS2 * 1e3;
+  const zapRequest = await parseZapRequest(url.searchParams.get("nostr"), millisats);
+  if (!zapRequest)
+    return null;
+  await ensureDatabase(env);
+  const provider = await getZapProvider(env);
+  const callback = new URL(provider.callback);
+  callback.searchParams.set("amount", String(millisats));
+  callback.searchParams.set("nostr", JSON.stringify(zapRequest));
+  const result = await fetchJson(callback.href, "follow");
+  const invoice = typeof result?.pr === "string" ? result.pr.toLowerCase() : "";
+  if (invoiceMillisats(invoice) !== millisats)
+    throw new Error("Zap provider returned an unusable invoice");
+  const verifyUrl = typeof result.verify === "string" && result.verify.startsWith("https://") ? result.verify : null;
   const session = env.RELAY_DATABASE.withSession("first-primary");
-  if (deletedEventIds.length === 0) {
-    return { success: true, message: "No events to delete", bookmark: session.getBookmark() ?? void 0 };
+  await session.batch([
+    session.prepare("DELETE FROM payment_invoices WHERE created_at < ?").bind(unixTime() - INVOICE_LIFETIME_SECONDS),
+    session.prepare("INSERT INTO payment_invoices (invoice, pubkey, verify_url, created_at) VALUES (?, ?, ?, ?)").bind(invoice, zapRequest.pubkey, verifyUrl, unixTime())
+  ]);
+  return invoice;
+}
+__name(createInvoice, "createInvoice");
+async function findPaidInvoice(pubkey, pending, env) {
+  const settled = await Promise.all(pending.map(async ({ invoice, verify_url }) => {
+    const status = verify_url ? await fetchJson(verify_url, "follow").catch(() => null) : null;
+    return status?.settled === true && String(status.pr ?? invoice).toLowerCase() === invoice;
+  }));
+  const index = settled.indexOf(true);
+  if (index >= 0)
+    return pending[index].invoice;
+  const provider = await getZapProvider(env);
+  const filter = {
+    kinds: [9735],
+    authors: [provider.pubkey],
+    "#p": [operatorPubkey()],
+    since: Math.min(...pending.map((row) => row.created_at)) - 60
+  };
+  const invoices = new Set(pending.map((row) => row.invoice));
+  for (const receipt of await fetchFromRelays(zapRelays2, [{ ...filter, "#P": [pubkey], limit: 100 }, { ...filter, limit: 500 }])) {
+    const invoice = tagValues(receipt, "bolt11")[0]?.toLowerCase();
+    if (receipt.kind !== 9735 || receipt.pubkey !== provider.pubkey || !invoices.has(invoice))
+      continue;
+    if (await verifyEvent(receipt))
+      return invoice;
   }
-  let deletedCount = 0;
-  const errors = [];
-  const idsToDelete = [];
-  if (deletedEventIds.length > 0) {
-    try {
-      const ownerPlaceholders = deletedEventIds.map(() => "?").join(",");
-      const ownerResult = await session.prepare(
-        `SELECT id, pubkey FROM events WHERE id IN (${ownerPlaceholders})`
-      ).bind(...deletedEventIds).all();
-      const eventOwners = /* @__PURE__ */ new Map();
-      for (const row of ownerResult.results) {
-        eventOwners.set(row.id, row.pubkey);
-      }
-      for (const eventId of deletedEventIds) {
-        const ownerPubkey = eventOwners.get(eventId);
-        if (!ownerPubkey) {
-          console.warn(`Event ${eventId} not found in D1. Nothing to delete (may be in queue).`);
-          continue;
-        }
-        if (ownerPubkey !== event.pubkey) {
-          console.warn(`Event ${eventId} does not belong to pubkey ${event.pubkey}. Skipping deletion.`);
-          errors.push(`unauthorized: cannot delete event ${eventId} - wrong pubkey`);
-          continue;
-        }
-        idsToDelete.push(eventId);
-      }
-    } catch (error) {
-      console.error("Error checking event ownership:", error);
-      errors.push("error checking event ownership");
-    }
+}
+__name(findPaidInvoice, "findPaidInvoice");
+var paymentLimiters = /* @__PURE__ */ new Map();
+function canRequestPayment(request) {
+  const ip = request.headers.get("CF-Connecting-IP") ?? "";
+  if (paymentLimiters.size >= 1e4)
+    paymentLimiters.clear();
+  let limiter = paymentLimiters.get(ip);
+  if (!limiter)
+    paymentLimiters.set(ip, limiter = new RateLimiter(10 / 6e4, 10));
+  return limiter.removeToken();
+}
+__name(canRequestPayment, "canRequestPayment");
+async function confirmPayment(pubkey, env) {
+  if ((await hasPaidForRelay([pubkey], env)).has(pubkey))
+    return true;
+  const session = env.RELAY_DATABASE.withSession("first-primary");
+  const now = unixTime();
+  const pending = await session.prepare(`
+    UPDATE payment_invoices SET checked_at = ?1
+    WHERE invoice IN (
+      SELECT invoice FROM payment_invoices
+      WHERE pubkey = ?2 AND paid_at IS NULL AND created_at > ?3 AND checked_at <= ?1 - 3
+      ORDER BY created_at DESC LIMIT 20
+    )
+    RETURNING invoice, verify_url, created_at
+  `).bind(now, pubkey, now - INVOICE_LIFETIME_SECONDS).all();
+  if (pending.results.length === 0)
+    return false;
+  const invoice = await findPaidInvoice(pubkey, pending.results, env);
+  if (!invoice)
+    return false;
+  await savePaidPubkey(pubkey, invoiceMillisats(invoice) / 1e3, env);
+  await session.prepare("UPDATE payment_invoices SET paid_at = ? WHERE invoice = ?").bind(now, invoice).run();
+  return true;
+}
+__name(confirmPayment, "confirmPayment");
+var nip05Results = /* @__PURE__ */ new Map();
+async function hasValidNip05(event, env) {
+  if (!checkValidNip052 || event.kind === 1059 || event.kind === 0)
+    return true;
+  const cached = nip05Results.get(event.pubkey);
+  if (cached && cached.expires > Date.now())
+    return cached.valid;
+  const valid = await validateNip05(event.pubkey, env).catch(() => false);
+  if (nip05Results.size >= 1e4)
+    nip05Results.clear();
+  nip05Results.set(event.pubkey, { valid, expires: Date.now() + (valid ? 36e5 : 6e4) });
+  return valid;
+}
+__name(hasValidNip05, "hasValidNip05");
+async function validateNip05(pubkey, env) {
+  const profile = await fetchProfile(pubkey, ["wss://relay.primal.net"], env);
+  const address = parseInternetIdentifier(profile?.nip05);
+  if (!address || blockedNip05Domains2.has(address.domain))
+    return false;
+  if (allowedNip05Domains2.size > 0 && !allowedNip05Domains2.has(address.domain))
+    return false;
+  const data = await fetchJson(`https://${address.domain}/.well-known/nostr.json?name=${encodeURIComponent(address.name)}`);
+  return findName(data?.names, address.name) === pubkey;
+}
+__name(validateNip05, "validateNip05");
+function findName(names, name) {
+  return Object.entries(names ?? {}).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1];
+}
+__name(findName, "findName");
+var MAX_FILTER_IDS = 5e3;
+function parseFilters(values) {
+  if (values.length === 0)
+    return "invalid: at least one filter required";
+  if (values.length > LIMITS2.filtersPerRequest)
+    return `invalid: too many filters (max ${LIMITS2.filtersPerRequest})`;
+  const filters = [];
+  for (const value of values) {
+    const filter = parseFilter(value);
+    if (typeof filter === "string")
+      return filter;
+    if (filter)
+      filters.push(filter);
   }
-  if (idsToDelete.length > 0) {
-    try {
-      const deleteStatements = [];
-      for (const eventId of idsToDelete) {
-        deleteStatements.push(
-          session.prepare("DELETE FROM tags WHERE event_id = ?").bind(eventId),
-          session.prepare("DELETE FROM content_hashes WHERE event_id = ?").bind(eventId),
-          session.prepare("DELETE FROM event_tags_cache_multi WHERE event_id = ?").bind(eventId),
-          session.prepare("DELETE FROM events WHERE id = ?").bind(eventId)
-        );
-      }
-      for (let i = 0; i < deleteStatements.length; i += 100) {
-        await session.batch(deleteStatements.slice(i, i + 100));
-      }
-      deletedCount = idsToDelete.length;
-      console.log(`Batch deleted ${deletedCount} events from D1.`);
-    } catch (error) {
-      console.error("Error batch deleting events:", error);
-      errors.push("error batch deleting events");
-    }
+  return filters;
+}
+__name(parseFilters, "parseFilters");
+function parseFilter(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return "invalid: filter must be an object";
+  const filter = { tags: [], limit: LIMITS2.queryLimit };
+  let empty = false;
+  for (const key of ["ids", "authors", "kinds"]) {
+    const list = value[key];
+    if (list === void 0 || list === null)
+      continue;
+    if (!Array.isArray(list))
+      return `invalid: ${key} must be an array`;
+    const valid = key === "kinds" ? list.every((item) => Number.isInteger(item) && item >= 0 && item <= 65535) : list.every((item) => typeof item === "string" && HEX_64.test(item));
+    if (!valid)
+      return `invalid: ${key} must contain only ${key === "kinds" ? "integers between 0 and 65535" : "64 character lowercase hex strings"}`;
+    if (key === "ids" && list.length > MAX_FILTER_IDS)
+      return `invalid: too many event IDs (max ${MAX_FILTER_IDS})`;
+    empty || (empty = list.length === 0);
+    filter[key] = Array.from(new Set(list)).sort();
   }
-  const saveResult = await saveEventToDatabase(event, env);
-  if (errors.length > 0) {
-    return { success: false, message: errors[0], bookmark: saveResult.bookmark ?? (session.getBookmark() ?? void 0) };
+  for (const key of ["since", "until", "limit"]) {
+    const number = value[key];
+    if (number === void 0 || number === null)
+      continue;
+    if (typeof number !== "number" || !Number.isFinite(number) || number < 0)
+      return `invalid: ${key} must be a non-negative integer`;
+    filter[key] = key === "limit" ? Math.min(Math.floor(number), LIMITS2.queryLimit) : Math.min(Math.floor(number), Number.MAX_SAFE_INTEGER);
   }
+  for (const key of Object.keys(value).sort()) {
+    if (!key.startsWith("#") || value[key] === void 0 || value[key] === null)
+      continue;
+    if (!/^#[a-zA-Z]$/.test(key))
+      return "unsupported: only single-letter tag filters are supported";
+    const list = value[key];
+    if (!Array.isArray(list) || !list.every((item) => typeof item === "string"))
+      return `invalid: ${key} must be an array of strings`;
+    empty || (empty = list.length === 0);
+    filter.tags.push([key[1], Array.from(new Set(list)).sort()]);
+  }
+  if (value.cursor !== void 0 && value.cursor !== null) {
+    const match = /^(\d{1,15}):([0-9a-f]{64})$/.exec(String(value.cursor));
+    if (!match)
+      return "invalid: cursor must be formatted as timestamp:id";
+    filter.cursor = [Number(match[1]), match[2]];
+  }
+  if (filter.since !== void 0 && filter.until !== void 0 && filter.since > filter.until)
+    empty = true;
+  return empty ? null : filter;
+}
+__name(parseFilter, "parseFilter");
+function countFilterValues(filter) {
+  return 1 + (filter.ids?.length ?? 0) + (filter.authors?.length ?? 0) + (filter.kinds?.length ?? 0) + filter.tags.reduce((total, [, values]) => total + values.length, 0);
+}
+__name(countFilterValues, "countFilterValues");
+var _SqlConditions = class _SqlConditions {
+  constructor() {
+    this.clauses = [];
+    this.values = [];
+  }
+  add(clause, ...values) {
+    this.clauses.push(clause);
+    this.values.push(...values);
+    return this;
+  }
+  addList(column, list) {
+    return list ? this.add(`${column} IN (SELECT value FROM json_each(?))`, JSON.stringify(list)) : this;
+  }
+  get sql() {
+    return this.clauses.length > 0 ? this.clauses.join(" AND ") : "1";
+  }
+  get params() {
+    return this.values;
+  }
+};
+__name(_SqlConditions, "SqlConditions");
+var SqlConditions = _SqlConditions;
+function addTimeRange(conditions, filter, table, idColumn) {
+  if (filter.since !== void 0)
+    conditions.add(`${table}.created_at >= ?`, filter.since);
+  if (filter.until !== void 0)
+    conditions.add(`${table}.created_at <= ?`, filter.until);
+  if (filter.cursor) {
+    const [timestamp, id] = filter.cursor;
+    conditions.add(`${table}.created_at <= ? AND (${table}.created_at < ? OR ${idColumn} > ?)`, timestamp, timestamp, id);
+  }
+}
+__name(addTimeRange, "addTimeRange");
+function addTagMatches(conditions, tags, idColumn) {
+  for (const [name, values] of tags) {
+    conditions.add(
+      INDEXED_TAGS.includes(name) ? `EXISTS (SELECT 1 FROM event_tags_cache_multi x WHERE x.event_id = ${idColumn} AND x.tag_type = ? AND x.tag_value IN (SELECT value FROM json_each(?)))` : `EXISTS (SELECT 1 FROM tags x WHERE x.event_id = ${idColumn} AND x.tag_name = ? AND x.tag_value IN (SELECT value FROM json_each(?)))`,
+      name,
+      JSON.stringify(values)
+    );
+  }
+}
+__name(addTagMatches, "addTagMatches");
+function selectEventRows(filter) {
+  const { ids, authors, kinds, tags } = filter;
+  const conditions = new SqlConditions();
+  const tieBreak = filter.cursor ? ", e.id" : "";
+  const fewAuthors = authors !== void 0 && authors.length <= 10;
+  const identifiers = tags.find(([name]) => name === "d");
+  const addressed = authors && kinds?.every(isAddressableKind) && identifiers && authors.length * kinds.length * identifiers[1].length <= 5e3;
+  const driver = ids || addressed ? void 0 : TAG_SELECTIVITY.map((name) => tags.find((tag) => tag[0] === name)).find((tag) => tag && (!fewAuthors || tag[0] === "e" || tag[0] === "a"));
+  if (driver) {
+    const index = kinds ? "idx_cache_multi_kind_type_value" : "idx_cache_multi_type_value_time";
+    conditions.add("m.tag_type = ?", driver[0]).addList("m.tag_value", driver[1]).addList("m.kind", kinds).addList("m.pubkey", authors);
+    addTimeRange(conditions, filter, "m", "m.event_id");
+    addTagMatches(conditions, tags.filter((tag) => tag !== driver), "m.event_id");
+    return {
+      sql: `id IN (SELECT event_id FROM (SELECT DISTINCT m.event_id, m.created_at FROM event_tags_cache_multi m INDEXED BY ${index} WHERE ${conditions.sql} ORDER BY m.created_at DESC${filter.cursor ? ", m.event_id" : ""} LIMIT ?))`,
+      params: [...conditions.params, filter.limit]
+    };
+  }
+  let source = "events e";
+  let remaining = tags;
+  if (ids) {
+    conditions.addList("e.id", ids);
+  } else if (addressed) {
+    addTimeRange(conditions, filter, "e", "e.id");
+    addTagMatches(conditions, tags.filter((tag) => tag !== identifiers), "e.id");
+    return {
+      sql: `rowid IN (SELECT e.rowid FROM json_each(?) a CROSS JOIN json_each(?) k CROSS JOIN json_each(?) d CROSS JOIN events e
+        WHERE e.pubkey = a.value AND e.kind = k.value AND e.tag_d = d.value AND e.kind >= 30000 AND e.kind < 40000 AND ${conditions.sql}
+        ORDER BY e.created_at DESC${tieBreak} LIMIT ?)`,
+      params: [authors, kinds, identifiers[1]].map((list) => JSON.stringify(list)).concat(conditions.params, filter.limit)
+    };
+  } else if (!fewAuthors && tags.length > 0) {
+    const [name, values] = tags[0];
+    conditions.add(
+      `e.id IN (SELECT event_id FROM (SELECT x.event_id, x.rowid AS position FROM tags x INDEXED BY idx_tags_name_value_event WHERE x.tag_name = ? AND x.tag_value IN (SELECT value FROM json_each(?)) ORDER BY position DESC LIMIT ${MAX_TAG_CANDIDATES}))`,
+      name,
+      JSON.stringify(values)
+    );
+    remaining = tags.slice(1);
+  } else if (authors) {
+    source += ` INDEXED BY ${kinds ? "idx_events_pubkey_kind_created_at" : "idx_events_pubkey_created_at"}`;
+  } else {
+    source += ` INDEXED BY ${kinds ? "idx_events_kind_created_at" : "idx_events_created_at"}`;
+  }
+  conditions.addList("e.pubkey", authors).addList("e.kind", kinds);
+  addTimeRange(conditions, filter, "e", "e.id");
+  addTagMatches(conditions, remaining, "e.id");
   return {
-    success: true,
-    message: deletedCount > 0 ? `Successfully deleted ${deletedCount} event(s)` : "No matching events found to delete",
-    bookmark: saveResult.bookmark ?? (session.getBookmark() ?? void 0)
+    sql: `rowid IN (SELECT e.rowid FROM ${source} WHERE ${conditions.sql} ORDER BY e.created_at DESC${tieBreak} LIMIT ?)`,
+    params: [...conditions.params, filter.limit]
   };
 }
-__name(processDeletionEvent, "processDeletionEvent");
-function chunkArray(array, chunkSize) {
-  const chunks = [];
-  for (let i = 0; i < array.length; i += chunkSize) {
-    chunks.push(array.slice(i, i + chunkSize));
-  }
-  return chunks;
-}
-__name(chunkArray, "chunkArray");
-var EVENT_COLS = "e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig";
-var EVENT_COLS_BARE = "id, pubkey, created_at, kind, tags, content, sig";
-function buildCountQuery(filter) {
-  const params = [];
-  const conditions = [];
-  const directTags = [];
-  const otherTags = [];
-  for (const [key, values] of Object.entries(filter)) {
-    if (key.startsWith("#") && Array.isArray(values) && values.length > 0) {
-      const tagName = key.substring(1);
-      if (["p", "e", "a", "t", "d", "r", "L", "s", "u"].includes(tagName)) {
-        directTags.push({ name: tagName, values });
-      } else {
-        otherTags.push({ name: tagName, values });
-      }
-    }
-  }
-  if (directTags.length > 0 && otherTags.length === 0) {
-    const cacheAlias = directTags.length === 1 ? "m" : "m0";
-    if (directTags.length === 1) {
-      const tagFilter = directTags[0];
-      const hasKinds = filter.kinds && filter.kinds.length > 0;
-      const indexHint = hasKinds && filter.kinds.length <= 10 ? " INDEXED BY idx_cache_multi_kind_type_value" : " INDEXED BY idx_cache_multi_type_value_time";
-      let sql2 = `SELECT COUNT(DISTINCT m.event_id) as count FROM event_tags_cache_multi m${indexHint}
-        WHERE m.tag_type = ? AND m.tag_value IN (${tagFilter.values.map(() => "?").join(",")})`;
-      params.push(tagFilter.name, ...tagFilter.values);
-      if (filter.authors && filter.authors.length > 0) {
-        sql2 += ` AND m.pubkey IN (${filter.authors.map(() => "?").join(",")})`;
-        params.push(...filter.authors);
-      }
-      if (hasKinds) {
-        sql2 += ` AND m.kind IN (${filter.kinds.map(() => "?").join(",")})`;
-        params.push(...filter.kinds);
-      }
-      if (filter.since) {
-        sql2 += " AND m.created_at >= ?";
-        params.push(filter.since);
-      }
-      if (filter.until) {
-        sql2 += " AND m.created_at <= ?";
-        params.push(filter.until);
-      }
-      return { sql: sql2, params };
-    } else {
-      const hasKindsMulti = filter.kinds && filter.kinds.length > 0;
-      const firstTag = directTags[0];
-      const firstHint = hasKindsMulti && filter.kinds.length <= 10 ? " INDEXED BY idx_cache_multi_kind_type_value" : " INDEXED BY idx_cache_multi_type_value_time";
-      const additionalJoins = directTags.slice(1).map((t, i) => {
-        const alias = `m${i + 1}`;
-        const placeholders = t.values.map(() => "?").join(",");
-        return `INNER JOIN event_tags_cache_multi ${alias} ON m0.event_id = ${alias}.event_id AND ${alias}.tag_type = ? AND ${alias}.tag_value IN (${placeholders})`;
-      }).join("\n        ");
-      let sql2 = `SELECT COUNT(DISTINCT m0.event_id) as count FROM event_tags_cache_multi m0${firstHint}
-        ${additionalJoins}
-        WHERE m0.tag_type = ? AND m0.tag_value IN (${firstTag.values.map(() => "?").join(",")})`;
-      params.push(firstTag.name, ...firstTag.values);
-      for (const tagFilter of directTags.slice(1)) {
-        params.push(tagFilter.name, ...tagFilter.values);
-      }
-      if (filter.authors && filter.authors.length > 0) {
-        sql2 += ` AND m0.pubkey IN (${filter.authors.map(() => "?").join(",")})`;
-        params.push(...filter.authors);
-      }
-      if (hasKindsMulti) {
-        sql2 += ` AND m0.kind IN (${filter.kinds.map(() => "?").join(",")})`;
-        params.push(...filter.kinds);
-      }
-      if (filter.since) {
-        sql2 += " AND m0.created_at >= ?";
-        params.push(filter.since);
-      }
-      if (filter.until) {
-        sql2 += " AND m0.created_at <= ?";
-        params.push(filter.until);
-      }
-      return { sql: sql2, params };
-    }
-  }
-  if (directTags.length > 0 || otherTags.length > 0) {
-    const allTags = [...directTags, ...otherTags];
-    if (allTags.length === 1) {
-      const tagFilter = allTags[0];
-      let sql2 = `SELECT COUNT(DISTINCT e.id) as count FROM events e
-        INNER JOIN tags t ON e.id = t.event_id
-        WHERE t.tag_name = ? AND t.tag_value IN (${tagFilter.values.map(() => "?").join(",")})`;
-      params.push(tagFilter.name, ...tagFilter.values);
-      if (filter.authors && filter.authors.length > 0) {
-        sql2 += ` AND e.pubkey IN (${filter.authors.map(() => "?").join(",")})`;
-        params.push(...filter.authors);
-      }
-      if (filter.kinds && filter.kinds.length > 0) {
-        sql2 += ` AND e.kind IN (${filter.kinds.map(() => "?").join(",")})`;
-        params.push(...filter.kinds);
-      }
-      if (filter.since) {
-        sql2 += " AND e.created_at >= ?";
-        params.push(filter.since);
-      }
-      if (filter.until) {
-        sql2 += " AND e.created_at <= ?";
-        params.push(filter.until);
-      }
-      return { sql: sql2, params };
-    } else {
-      const tagConditions = allTags.map((t) => {
-        const placeholders = t.values.map(() => "?").join(",");
-        return `(t.tag_name = ? AND t.tag_value IN (${placeholders}))`;
-      }).join(" OR ");
-      for (const tagFilter of allTags) {
-        params.push(tagFilter.name, ...tagFilter.values);
-      }
-      let sql2 = `SELECT COUNT(DISTINCT e.id) as count FROM events e
-        INNER JOIN tags t ON e.id = t.event_id
-        WHERE ${tagConditions}`;
-      if (filter.authors && filter.authors.length > 0) {
-        sql2 += ` AND e.pubkey IN (${filter.authors.map(() => "?").join(",")})`;
-        params.push(...filter.authors);
-      }
-      if (filter.kinds && filter.kinds.length > 0) {
-        sql2 += ` AND e.kind IN (${filter.kinds.map(() => "?").join(",")})`;
-        params.push(...filter.kinds);
-      }
-      if (filter.since) {
-        sql2 += " AND e.created_at >= ?";
-        params.push(filter.since);
-      }
-      if (filter.until) {
-        sql2 += " AND e.created_at <= ?";
-        params.push(filter.until);
-      }
-      sql2 += ` GROUP BY e.id HAVING COUNT(DISTINCT t.tag_name) = ?`;
-      params.push(allTags.length);
-      sql2 = `SELECT COUNT(*) as count FROM (${sql2})`;
-      return { sql: sql2, params };
-    }
-  }
-  let sql = "SELECT COUNT(*) as count FROM events";
-  if (filter.ids && filter.ids.length > 0) {
-    conditions.push(`id IN (${filter.ids.map(() => "?").join(",")})`);
-    params.push(...filter.ids);
-  }
-  if (filter.authors && filter.authors.length > 0) {
-    conditions.push(`pubkey IN (${filter.authors.map(() => "?").join(",")})`);
-    params.push(...filter.authors);
-  }
-  if (filter.kinds && filter.kinds.length > 0) {
-    conditions.push(`kind IN (${filter.kinds.map(() => "?").join(",")})`);
-    params.push(...filter.kinds);
-  }
-  if (filter.since) {
-    conditions.push("created_at >= ?");
-    params.push(filter.since);
-  }
-  if (filter.until) {
-    conditions.push("created_at <= ?");
-    params.push(filter.until);
-  }
-  if (conditions.length > 0) {
-    sql += " WHERE " + conditions.join(" AND ");
-  }
-  return { sql, params };
-}
-__name(buildCountQuery, "buildCountQuery");
-function buildQuery(filter) {
-  const params = [];
-  const conditions = [];
-  let tagCount = 0;
-  const directTags = [];
-  const otherTags = [];
-  for (const [key, values] of Object.entries(filter)) {
-    if (key.startsWith("#") && Array.isArray(values) && values.length > 0) {
-      tagCount += values.length;
-      const tagName = key.substring(1);
-      if (["p", "e", "a", "t", "d", "r", "L", "s", "u"].includes(tagName)) {
-        directTags.push({ name: tagName, values });
-      } else {
-        otherTags.push({ name: tagName, values });
-      }
-    }
-  }
-  if (directTags.length > 0 && otherTags.length === 0) {
-    let sql2;
-    const whereConditions = [];
-    const cacheAlias = directTags.length === 1 ? "m" : "m0";
-    if (directTags.length === 1) {
-      const tagFilter = directTags[0];
-      const hasKinds2 = filter.kinds && filter.kinds.length > 0;
-      let indexHint2 = "";
-      if (hasKinds2 && filter.kinds.length <= 10) {
-        indexHint2 = " INDEXED BY idx_cache_multi_kind_type_value";
-      } else {
-        indexHint2 = " INDEXED BY idx_cache_multi_type_value_time";
-      }
-      sql2 = `SELECT DISTINCT ${EVENT_COLS} FROM events e
-        INNER JOIN event_tags_cache_multi m${indexHint2} ON e.id = m.event_id
-        WHERE m.tag_type = ? AND m.tag_value IN (${tagFilter.values.map(() => "?").join(",")})`;
-      params.push(tagFilter.name, ...tagFilter.values);
-    } else {
-      const hasKindsMulti = filter.kinds && filter.kinds.length > 0;
-      const tagConditions = directTags.map((t, i) => {
-        const alias = `m${i}`;
-        const placeholders = t.values.map(() => "?").join(",");
-        const hint = i === 0 ? hasKindsMulti && filter.kinds.length <= 10 ? " INDEXED BY idx_cache_multi_kind_type_value" : " INDEXED BY idx_cache_multi_type_value_time" : "";
-        return `INNER JOIN event_tags_cache_multi ${alias}${hint} ON e.id = ${alias}.event_id AND ${alias}.tag_type = ? AND ${alias}.tag_value IN (${placeholders})`;
-      }).join("\n        ");
-      sql2 = `SELECT DISTINCT ${EVENT_COLS} FROM events e
-        ${tagConditions}
-        WHERE 1=1`;
-      for (const tagFilter of directTags) {
-        params.push(tagFilter.name, ...tagFilter.values);
-      }
-    }
-    if (filter.ids && filter.ids.length > 0) {
-      whereConditions.push(`e.id IN (${filter.ids.map(() => "?").join(",")})`);
-      params.push(...filter.ids);
-    }
-    if (filter.authors && filter.authors.length > 0) {
-      whereConditions.push(`e.pubkey IN (${filter.authors.map(() => "?").join(",")})`);
-      params.push(...filter.authors);
-    }
-    if (filter.kinds && filter.kinds.length > 0) {
-      whereConditions.push(`${cacheAlias}.kind IN (${filter.kinds.map(() => "?").join(",")})`);
-      params.push(...filter.kinds);
-    }
-    if (filter.since) {
-      whereConditions.push(`${cacheAlias}.created_at >= ?`);
-      params.push(filter.since);
-    }
-    if (filter.until) {
-      whereConditions.push(`${cacheAlias}.created_at <= ?`);
-      params.push(filter.until);
-    }
-    if (filter.cursor) {
-      const [timestamp, lastId] = filter.cursor.split(":");
-      whereConditions.push(`(${cacheAlias}.created_at < ? OR (${cacheAlias}.created_at = ? AND e.id > ?))`);
-      params.push(parseInt(timestamp), parseInt(timestamp), lastId);
-    }
-    if (whereConditions.length > 0) {
-      sql2 += " AND " + whereConditions.join(" AND ");
-    }
-    sql2 += ` ORDER BY ${cacheAlias}.created_at DESC LIMIT ?`;
-    params.push(Math.min(filter.limit || 500, 500));
-    return { sql: sql2, params };
-  }
-  if (tagCount > 0) {
-    const allTags = [...directTags, ...otherTags];
-    if (allTags.length === 1) {
-      const tagFilter = allTags[0];
-      let sql3 = `SELECT ${EVENT_COLS} FROM events e
-        INNER JOIN tags t ON e.id = t.event_id
-        WHERE t.tag_name = ? AND t.tag_value IN (${tagFilter.values.map(() => "?").join(",")})`;
-      params.push(tagFilter.name, ...tagFilter.values);
-      const whereConditions2 = [];
-      if (filter.ids && filter.ids.length > 0) {
-        whereConditions2.push(`e.id IN (${filter.ids.map(() => "?").join(",")})`);
-        params.push(...filter.ids);
-      }
-      if (filter.authors && filter.authors.length > 0) {
-        whereConditions2.push(`e.pubkey IN (${filter.authors.map(() => "?").join(",")})`);
-        params.push(...filter.authors);
-      }
-      if (filter.kinds && filter.kinds.length > 0) {
-        whereConditions2.push(`e.kind IN (${filter.kinds.map(() => "?").join(",")})`);
-        params.push(...filter.kinds);
-      }
-      if (filter.since) {
-        whereConditions2.push("e.created_at >= ?");
-        params.push(filter.since);
-      }
-      if (filter.until) {
-        whereConditions2.push("e.created_at <= ?");
-        params.push(filter.until);
-      }
-      if (filter.cursor) {
-        const [timestamp, lastId] = filter.cursor.split(":");
-        whereConditions2.push("(e.created_at < ? OR (e.created_at = ? AND e.id > ?))");
-        params.push(parseInt(timestamp), parseInt(timestamp), lastId);
-      }
-      if (whereConditions2.length > 0) {
-        sql3 += " AND " + whereConditions2.join(" AND ");
-      }
-      sql3 += " ORDER BY e.created_at DESC";
-      sql3 += " LIMIT ?";
-      params.push(Math.min(filter.limit || 500, 500));
-      return { sql: sql3, params };
-    }
-    const tagConditions = allTags.map((t) => {
-      const placeholders = t.values.map(() => "?").join(",");
-      return `(t.tag_name = ? AND t.tag_value IN (${placeholders}))`;
-    }).join(" OR ");
-    for (const tagFilter of allTags) {
-      params.push(tagFilter.name, ...tagFilter.values);
-    }
-    let sql2 = `SELECT ${EVENT_COLS} FROM events e
-      INNER JOIN tags t ON e.id = t.event_id
-      WHERE ${tagConditions}`;
-    const whereConditions = [];
-    if (filter.ids && filter.ids.length > 0) {
-      whereConditions.push(`e.id IN (${filter.ids.map(() => "?").join(",")})`);
-      params.push(...filter.ids);
-    }
-    if (filter.authors && filter.authors.length > 0) {
-      whereConditions.push(`e.pubkey IN (${filter.authors.map(() => "?").join(",")})`);
-      params.push(...filter.authors);
-    }
-    if (filter.kinds && filter.kinds.length > 0) {
-      whereConditions.push(`e.kind IN (${filter.kinds.map(() => "?").join(",")})`);
-      params.push(...filter.kinds);
-    }
-    if (filter.since) {
-      whereConditions.push("e.created_at >= ?");
-      params.push(filter.since);
-    }
-    if (filter.until) {
-      whereConditions.push("e.created_at <= ?");
-      params.push(filter.until);
-    }
-    if (filter.cursor) {
-      const [timestamp, lastId] = filter.cursor.split(":");
-      whereConditions.push("(e.created_at < ? OR (e.created_at = ? AND e.id > ?))");
-      params.push(parseInt(timestamp), parseInt(timestamp), lastId);
-    }
-    if (whereConditions.length > 0) {
-      sql2 += " AND " + whereConditions.join(" AND ");
-    }
-    sql2 += " GROUP BY e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig";
-    sql2 += ` HAVING COUNT(DISTINCT t.tag_name) = ?`;
-    params.push(allTags.length);
-    sql2 += " ORDER BY e.created_at DESC";
-    sql2 += " LIMIT ?";
-    params.push(Math.min(filter.limit || 500, 500));
-    return { sql: sql2, params };
-  }
-  let indexHint = "";
-  const hasAuthors = filter.authors && filter.authors.length > 0;
-  const hasKinds = filter.kinds && filter.kinds.length > 0;
-  const hasTimeRange = filter.since || filter.until;
-  const authorCount = filter.authors?.length || 0;
-  const kindCount = filter.kinds?.length || 0;
-  if (hasAuthors && hasKinds && authorCount <= 10 && kindCount <= 10) {
-    if (authorCount <= kindCount) {
-      indexHint = " INDEXED BY idx_events_pubkey_kind_created_at";
-    } else {
-      indexHint = " INDEXED BY idx_events_kind_pubkey_created_at";
-    }
-  } else if (hasAuthors && authorCount <= 5 && !hasKinds) {
-    indexHint = " INDEXED BY idx_events_pubkey_created_at";
-  } else if (hasKinds && kindCount <= 5 && !hasAuthors) {
-    indexHint = " INDEXED BY idx_events_kind_created_at";
-  } else if (hasAuthors && hasKinds && authorCount > 10) {
-    indexHint = " INDEXED BY idx_events_kind_created_at";
-  } else if (!hasAuthors && !hasKinds && hasTimeRange) {
-    indexHint = " INDEXED BY idx_events_created_at";
-  }
-  let sql = `SELECT ${EVENT_COLS_BARE} FROM events${indexHint}`;
-  if (filter.ids && filter.ids.length > 0) {
-    conditions.push(`id IN (${filter.ids.map(() => "?").join(",")})`);
-    params.push(...filter.ids);
-  }
-  if (filter.authors && filter.authors.length > 0) {
-    conditions.push(`pubkey IN (${filter.authors.map(() => "?").join(",")})`);
-    params.push(...filter.authors);
-  }
-  if (filter.kinds && filter.kinds.length > 0) {
-    conditions.push(`kind IN (${filter.kinds.map(() => "?").join(",")})`);
-    params.push(...filter.kinds);
-  }
-  if (filter.since) {
-    conditions.push("created_at >= ?");
-    params.push(filter.since);
-  }
-  if (filter.until) {
-    conditions.push("created_at <= ?");
-    params.push(filter.until);
-  }
-  if (filter.cursor) {
-    const [timestamp, lastId] = filter.cursor.split(":");
-    conditions.push("(created_at < ? OR (created_at = ? AND id > ?))");
-    params.push(parseInt(timestamp), parseInt(timestamp), lastId);
-  }
-  if (conditions.length > 0) {
-    sql += " WHERE " + conditions.join(" AND ");
-  }
-  sql += " ORDER BY created_at DESC";
-  sql += " LIMIT ?";
-  params.push(Math.min(filter.limit || 500, 500));
-  return { sql, params };
+__name(selectEventRows, "selectEventRows");
+function buildQuery(filter, maxBytes) {
+  const rows = selectEventRows(filter);
+  const size = "OCTET_LENGTH(content) + OCTET_LENGTH(tags)";
+  return {
+    sql: `SELECT id, pubkey, created_at, kind, tags, content, sig, total FROM (
+      SELECT id, pubkey, created_at, kind, tags, content, sig, ${size} AS size,
+        SUM(${size}) OVER (ORDER BY created_at DESC, id ROWS UNBOUNDED PRECEDING) AS total
+      FROM events WHERE ${rows.sql}
+    ) WHERE total - size < ? ORDER BY created_at DESC, id LIMIT ?`,
+    params: [...rows.params, maxBytes, filter.limit]
+  };
 }
 __name(buildQuery, "buildQuery");
-async function queryDatabaseChunked(filter, bookmark, env) {
-  const session = env.RELAY_DATABASE.withSession(bookmark);
-  const allRows = /* @__PURE__ */ new Map();
-  const baseFilter = { ...filter };
-  const needsChunking = {
-    ids: false,
-    authors: false,
-    kinds: false,
-    tags: {}
-  };
-  if (filter.ids && filter.ids.length > CHUNK_SIZE) {
-    needsChunking.ids = true;
-    delete baseFilter.ids;
-  }
-  if (filter.authors && filter.authors.length > CHUNK_SIZE) {
-    needsChunking.authors = true;
-    delete baseFilter.authors;
-  }
-  if (filter.kinds && filter.kinds.length > CHUNK_SIZE) {
-    needsChunking.kinds = true;
-    delete baseFilter.kinds;
-  }
-  for (const [key, values] of Object.entries(filter)) {
-    if (key.startsWith("#") && Array.isArray(values) && values.length > CHUNK_SIZE) {
-      needsChunking.tags[key] = true;
-      delete baseFilter[key];
-    }
-  }
-  const processStringChunks = /* @__PURE__ */ __name(async (filterType, values) => {
-    const chunks = chunkArray(values, CHUNK_SIZE);
-    for (const chunk of chunks) {
-      const chunkFilter = { ...baseFilter };
-      if (filterType === "ids") {
-        chunkFilter.ids = chunk;
-      } else if (filterType === "authors") {
-        chunkFilter.authors = chunk;
-      } else if (filterType.startsWith("#")) {
-        chunkFilter[filterType] = chunk;
-      }
-      const query = buildQuery(chunkFilter);
-      try {
-        const result = await session.prepare(query.sql).bind(...query.params).all();
-        for (const row of result.results) {
-          allRows.set(row.id, row);
-        }
-      } catch (error) {
-        console.error(`Error in chunk query: ${error}`);
-      }
-    }
-  }, "processStringChunks");
-  const processNumberChunks = /* @__PURE__ */ __name(async (filterType, values) => {
-    const chunks = chunkArray(values, CHUNK_SIZE);
-    for (const chunk of chunks) {
-      const chunkFilter = { ...baseFilter };
-      chunkFilter.kinds = chunk;
-      const query = buildQuery(chunkFilter);
-      try {
-        const result = await session.prepare(query.sql).bind(...query.params).all();
-        for (const row of result.results) {
-          allRows.set(row.id, row);
-        }
-      } catch (error) {
-        console.error(`Error in chunk query: ${error}`);
-      }
-    }
-  }, "processNumberChunks");
-  if (needsChunking.ids && filter.ids) {
-    await processStringChunks("ids", filter.ids);
-  }
-  if (needsChunking.authors && filter.authors) {
-    await processStringChunks("authors", filter.authors);
-  }
-  if (needsChunking.kinds && filter.kinds) {
-    await processNumberChunks("kinds", filter.kinds);
-  }
-  for (const [tagKey, _] of Object.entries(needsChunking.tags)) {
-    const tagValues = filter[tagKey];
-    if (Array.isArray(tagValues) && tagValues.every((v) => typeof v === "string")) {
-      await processStringChunks(tagKey, tagValues);
-    }
-  }
-  if (!needsChunking.ids && !needsChunking.authors && !needsChunking.kinds && Object.keys(needsChunking.tags).length === 0) {
-    const query = buildQuery(filter);
-    try {
-      const result = await session.prepare(query.sql).bind(...query.params).all();
-      for (const row of result.results) {
-        allRows.set(row.id, row);
-      }
-    } catch (error) {
-      console.error(`Error in query: ${error}`);
-    }
-  }
-  const events = Array.from(allRows.values()).map((row) => ({
-    id: row.id,
-    pubkey: row.pubkey,
-    created_at: row.created_at,
-    kind: row.kind,
-    tags: JSON.parse(row.tags),
-    content: row.content,
-    sig: row.sig
-  }));
-  console.log(`Found ${events.length} events (chunked)`);
-  return { events };
-}
-__name(queryDatabaseChunked, "queryDatabaseChunked");
-async function queryEvents(filters, bookmark, env) {
-  try {
-    console.log(`Processing query with ${filters.length} filters and bookmark: ${bookmark}`);
-    const session = env.RELAY_DATABASE.withSession(bookmark);
-    const eventSet = /* @__PURE__ */ new Map();
-    const chunkedFilters = [];
-    const batchableFilters = [];
+var resultBytesPerFilter = /* @__PURE__ */ __name((filters) => Math.floor(MAX_RESULT_BYTES / Math.max(1, filters)), "resultBytesPerFilter");
+var compareEvents = /* @__PURE__ */ __name((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0), "compareEvents");
+var toStoredEvent = /* @__PURE__ */ __name((row) => new StoredEvent(row.id, row.pubkey, row.created_at, row.kind, row.tags, row.content, row.sig), "toStoredEvent");
+async function queryDatabase(requests, env) {
+  const session = env.RELAY_DATABASE.withSession("first-unconstrained");
+  const statements = [session.prepare(`SELECT value FROM system_config WHERE key = 'archive_shards'`)];
+  for (const filters of requests) {
     for (const filter of filters) {
-      const complexity = calculateQueryComplexity(filter);
-      if (complexity > MAX_QUERY_COMPLEXITY) {
-        console.warn(`Query too complex (complexity: ${complexity}), skipping filter`);
-        continue;
-      }
-      const needsChunking = filter.ids && filter.ids.length > CHUNK_SIZE || filter.authors && filter.authors.length > CHUNK_SIZE || filter.kinds && filter.kinds.length > CHUNK_SIZE || Object.entries(filter).some(
-        ([key, values]) => key.startsWith("#") && Array.isArray(values) && values.length > CHUNK_SIZE
-      );
-      if (needsChunking) {
-        chunkedFilters.push(filter);
-      } else {
-        batchableFilters.push(filter);
-      }
+      const query = buildQuery(filter, resultBytesPerFilter(filters.length));
+      statements.push(session.prepare(query.sql).bind(...query.params));
     }
-    let totalEventsRead = 0;
-    for (const filter of chunkedFilters) {
-      if (totalEventsRead >= GLOBAL_MAX_EVENTS) {
-        console.warn(`Global event limit reached (${GLOBAL_MAX_EVENTS}), stopping query`);
-        break;
-      }
-      console.log(`Filter has arrays >${CHUNK_SIZE} items, using chunked query...`);
-      const chunkedResult = await queryDatabaseChunked(filter, bookmark, env);
-      for (const event of chunkedResult.events) {
-        if (totalEventsRead >= GLOBAL_MAX_EVENTS)
-          break;
-        eventSet.set(event.id, event);
-        totalEventsRead++;
-      }
-    }
-    if (batchableFilters.length > 0 && totalEventsRead < GLOBAL_MAX_EVENTS) {
-      const validFilters = [];
-      for (const filter of batchableFilters) {
-        const hasTagFilters = Object.keys(filter).some((key) => key.startsWith("#"));
-        if (hasTagFilters) {
-          const countQuery = buildCountQuery(filter);
-          const countResult = await session.prepare(countQuery.sql).bind(...countQuery.params).first();
-          const estimatedRows = countResult?.count || 0;
-          if (estimatedRows > 1e4) {
-            console.warn(`Query precheck: estimated ${estimatedRows} rows, skipping filter to prevent timeout`);
-            continue;
-          } else {
-            console.log(`Query precheck: estimated ${estimatedRows} rows, proceeding`);
-          }
-        }
-        validFilters.push(filter);
-      }
-      if (validFilters.length === 0) {
-        console.warn("All filters were too expensive after COUNT precheck");
-      } else {
-        const queries = validFilters.map((filter) => {
-          const query = buildQuery(filter);
-          return session.prepare(query.sql).bind(...query.params);
-        });
-        try {
-          const results = await session.batch(queries);
-          const allRows = [];
-          for (let i = 0; i < results.length; i++) {
-            const result = results[i];
-            if (i === 0 && result.meta) {
-              console.log({
-                servedByRegion: result.meta.served_by_region ?? "",
-                servedByPrimary: result.meta.served_by_primary ?? false,
-                batchSize: results.length
-              });
-            }
-            if (result.success && result.results) {
-              for (const row of result.results) {
-                if (totalEventsRead >= GLOBAL_MAX_EVENTS)
-                  break;
-                allRows.push(row);
-                totalEventsRead++;
-              }
-            } else if (!result.success) {
-              console.error(`Batch query ${i} failed:`, result.error);
-            }
-          }
-          for (const row of allRows) {
-            const event = {
-              id: row.id,
-              pubkey: row.pubkey,
-              created_at: row.created_at,
-              kind: row.kind,
-              tags: JSON.parse(row.tags),
-              content: row.content,
-              sig: row.sig
-            };
-            eventSet.set(event.id, event);
-          }
-        } catch (error) {
-          console.error(`Batch query execution error: ${error.message}`);
-          throw error;
-        }
-      }
-    }
-    const events = Array.from(eventSet.values()).sort((a, b) => {
-      if (b.created_at !== a.created_at) {
-        return b.created_at - a.created_at;
-      }
-      return a.id.localeCompare(b.id);
-    });
-    const newBookmark = session.getBookmark();
-    console.log(`Found ${events.length} events. New bookmark: ${newBookmark}`);
-    return { events, bookmark: newBookmark };
-  } catch (error) {
-    console.error(`Error querying events: ${error.message}`);
-    return { events: [], bookmark: null };
+  }
+  const [manifest, ...results] = await session.batch(statements);
+  const archives = parseArchiveShards(manifest.results[0]?.value);
+  return Promise.all(requests.map(async (filters) => {
+    const rows = results.splice(0, filters.length).map((result) => result.results);
+    const events = await Promise.all(filters.map((filter, i) => completeFromArchives(filter, rows[i], resultBytesPerFilter(filters.length), archives, env)));
+    return { events, archives };
+  }));
+}
+__name(queryDatabase, "queryDatabase");
+var isArchivableKind = /* @__PURE__ */ __name((kind) => kind !== 5 && !isReplaceableKind(kind) && !isAddressableKind(kind) && !pruneProtectedKinds2.has(kind), "isArchivableKind");
+var ARCHIVABLE_SQL = `kind NOT IN (${[0, 3, 5, ...pruneProtectedKinds2].join(", ")}) AND NOT (kind >= 10000 AND kind < 20000) AND NOT (kind >= 30000 AND kind < 40000)`;
+function parseArchiveShards(value) {
+  return typeof value === "string" ? JSON.parse(value) : [];
+}
+__name(parseArchiveShards, "parseArchiveShards");
+var _ArchiveUnsupportedError = class _ArchiveUnsupportedError extends Error {
+};
+__name(_ArchiveUnsupportedError, "ArchiveUnsupportedError");
+var ArchiveUnsupportedError = _ArchiveUnsupportedError;
+async function callArchive(name, action, body, env) {
+  const stub = env.RELAY_WEBSOCKET.get(env.RELAY_WEBSOCKET.idFromName(name));
+  const response = await stub.fetch(new Request(`https://internal/archive/${action}`, { method: "POST", body: JSON.stringify(body) }));
+  if (response.status === 501)
+    throw new ArchiveUnsupportedError("Durable Object storage has no SQLite support");
+  if (!response.ok)
+    throw new Error(`Archive ${name} failed to ${action}: ${response.status}`);
+  return await response.json();
+}
+__name(callArchive, "callArchive");
+async function completeFromArchives(filter, rows, maxBytes, archives, env) {
+  const last = rows[rows.length - 1];
+  const truncated = last !== void 0 && last.total >= maxBytes;
+  const events = new Map(rows.map((row) => [row.id, toStoredEvent(row)]));
+  const searchable = !truncated && archives.length > 0 && (!filter.kinds || filter.kinds.some(isArchivableKind)) && events.size < (filter.ids?.length ?? Infinity);
+  if (!searchable)
+    return Array.from(events.values());
+  const bytesLeft = maxBytes - (last?.total ?? 0);
+  const oldestNeeded = /* @__PURE__ */ __name(() => {
+    if (events.size < filter.limit)
+      return filter.since ?? 0;
+    return Math.max(filter.since ?? 0, Array.from(events.values()).sort(compareEvents)[filter.limit - 1].created_at);
+  }, "oldestNeeded");
+  const shards = archives.filter((shard) => shard.min <= Math.min(filter.until ?? Infinity, filter.cursor?.[0] ?? Infinity)).sort((a, b) => b.max - a.max);
+  for (let width = 1; shards.length > 0; width *= 2) {
+    const since = oldestNeeded();
+    const group = shards.splice(0, width).filter((shard) => shard.max >= since);
+    if (group.length === 0)
+      break;
+    const found = await Promise.all(group.map((shard) => callArchive(shard.name, "query", { filter: { ...filter, since }, maxBytes: bytesLeft }, env)));
+    for (const row of found.flat())
+      events.set(row.id, toStoredEvent(row));
+  }
+  return Array.from(events.values()).sort(compareEvents).slice(0, filter.limit);
+}
+__name(completeFromArchives, "completeFromArchives");
+var eventClass = /* @__PURE__ */ __name((kind) => isReplaceableKind(kind) ? 1 : isAddressableKind(kind) ? 2 : 0, "eventClass");
+var identifierTag = /* @__PURE__ */ __name((event) => event.tags.find((tag) => tag[0] === "d")?.[1] ?? "", "identifierTag");
+function eventAddress(event) {
+  switch (eventClass(event.kind)) {
+    case 1:
+      return `${event.kind}:${event.pubkey}:`;
+    case 2:
+      return `${event.kind}:${event.pubkey}:${event.tags.find((tag) => tag[0] === "d")?.[1] ?? ""}`;
+    default:
+      return null;
   }
 }
-__name(queryEvents, "queryEvents");
-function handleRelayInfoRequest(request) {
-  const responseInfo = { ...relayInfo2 };
+__name(eventAddress, "eventAddress");
+var INCOMING_EVENTS = `incoming AS MATERIALIZED (
+  SELECT value->>0 AS id, value->>1 AS pubkey, value->>2 AS created_at, value->>3 AS kind, value->4 AS tags, value->>5 AS content,
+    value->>6 AS sig, value->>7 AS class, value->>8 AS tag_d, value->>9 AS hash
+  FROM json_each(?1)
+)`;
+var IS_DELETED = `(i.kind != 5 AND (
+  EXISTS (SELECT 1 FROM event_tags_cache_multi d INDEXED BY idx_cache_multi_kind_type_value
+    WHERE d.kind = 5 AND d.tag_type = 'e' AND d.tag_value = i.id AND d.pubkey = i.pubkey)
+  OR (i.class != 0 AND EXISTS (SELECT 1 FROM event_tags_cache_multi d INDEXED BY idx_cache_multi_kind_type_value
+    WHERE d.kind = 5 AND d.tag_type = 'a' AND d.tag_value = i.kind || ':' || i.pubkey || ':' || i.tag_d
+      AND d.created_at >= i.created_at AND d.pubkey = i.pubkey))
+))`;
+var IS_SUPERSEDED = `(CASE i.class
+  WHEN 1 THEN EXISTS (SELECT 1 FROM events n INDEXED BY idx_events_pubkey_kind_created_at
+    WHERE n.pubkey = i.pubkey AND n.kind = i.kind AND n.created_at >= i.created_at AND (n.created_at > i.created_at OR n.id < i.id))
+  WHEN 2 THEN EXISTS (SELECT 1 FROM events n
+    WHERE n.pubkey = i.pubkey AND n.kind = i.kind AND n.kind >= 30000 AND n.kind < 40000 AND n.tag_d = i.tag_d
+      AND (n.created_at > i.created_at OR (n.created_at = i.created_at AND n.id < i.id)))
+  ELSE 0 END)`;
+var IS_REPEATED = `(i.hash IS NOT NULL AND EXISTS (SELECT 1 FROM content_hashes h WHERE h.hash = i.hash AND h.event_id != i.id))`;
+var toIncoming = /* @__PURE__ */ __name(({ event, hash }, withContent) => [
+  event.id,
+  event.pubkey,
+  event.created_at,
+  event.kind,
+  withContent ? event.tags : [],
+  withContent ? event.content : "",
+  withContent ? event.sig : "",
+  eventClass(event.kind),
+  identifierTag(event),
+  hash ?? null
+], "toIncoming");
+async function checkEvents(pending, env) {
+  const session = env.RELAY_DATABASE.withSession("first-unconstrained");
+  const result = await session.prepare(`
+    WITH ${INCOMING_EVENTS}
+    SELECT i.id AS id, CASE
+      WHEN EXISTS (SELECT 1 FROM events e WHERE e.id = i.id) THEN 'duplicate'
+      WHEN ${IS_DELETED} THEN 'deleted'
+      WHEN ${IS_SUPERSEDED} THEN 'superseded'
+      WHEN ${IS_REPEATED} THEN 'repeated'
+      ELSE 'new' END AS status
+    FROM incoming i
+  `).bind(JSON.stringify(pending.map((item) => toIncoming(item, false)))).all();
+  return new Map(result.results.map((row) => [row.id, row.status]));
+}
+__name(checkEvents, "checkEvents");
+var INSERT_EVENTS = `
+  WITH ${INCOMING_EVENTS}
+  INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, tag_d)
+  SELECT i.id, i.pubkey, i.created_at, i.kind, i.tags, i.content, i.sig, CASE WHEN i.class = 2 THEN i.tag_d END
+  FROM incoming i
+  WHERE NOT ${IS_DELETED} AND NOT ${IS_SUPERSEDED} AND NOT ${IS_REPEATED}
+  ON CONFLICT(id) DO NOTHING`;
+var INSERT_INDEXED_TAGS = `
+  INSERT OR IGNORE INTO event_tags_cache_multi (event_id, pubkey, kind, created_at, tag_type, tag_value)
+  SELECT i.value->>0, i.value->>1, i.value->>3, i.value->>2, t.value->>0, t.value->>1
+  FROM json_each(?1) i CROSS JOIN json_each(i.value, '$[4]') t
+  WHERE t.value->>0 IN (${quoteList(INDEXED_TAGS)}) AND LENGTH(t.value->>1) <= ${MAX_TAG_VALUE_LENGTH}
+    AND EXISTS (SELECT 1 FROM events e WHERE e.id = i.value->>0)`;
+var INSERT_OTHER_TAGS = `
+  INSERT INTO tags (event_id, tag_name, tag_value)
+  SELECT i.value->>0, t.value->>0, t.value->>1
+  FROM json_each(?1) i CROSS JOIN json_each(i.value, '$[4]') t
+  WHERE (LENGTH(t.value->>0) = 1 OR t.value->>0 = 'expiration') AND t.value->>0 NOT IN (${quoteList(INDEXED_TAGS)})
+    AND LENGTH(t.value->>1) <= ${MAX_TAG_VALUE_LENGTH}
+    AND EXISTS (SELECT 1 FROM events e WHERE e.id = i.value->>0)
+    AND NOT EXISTS (SELECT 1 FROM tags x WHERE x.event_id = i.value->>0)`;
+var INSERT_CONTENT_HASHES = `
+  INSERT OR IGNORE INTO content_hashes (hash, event_id, pubkey, created_at)
+  SELECT i.value->>9, i.value->>0, i.value->>1, i.value->>2 FROM json_each(?1) i
+  WHERE i.value->>9 IS NOT NULL AND EXISTS (SELECT 1 FROM events e WHERE e.id = i.value->>0)`;
+var SUPERSEDED_IDS = `
+  SELECT o.id FROM json_each(?1) i CROSS JOIN events o INDEXED BY idx_events_pubkey_kind_created_at
+  WHERE i.value->>7 = 1 AND o.pubkey = i.value->>1 AND o.kind = i.value->>3 AND o.created_at <= i.value->>2
+    AND (o.created_at < i.value->>2 OR o.id > i.value->>0) AND EXISTS (SELECT 1 FROM events n WHERE n.id = i.value->>0)
+  UNION ALL
+  SELECT o.id FROM json_each(?1) i CROSS JOIN events o
+  WHERE i.value->>7 = 2 AND o.pubkey = i.value->>1 AND o.kind = i.value->>3 AND o.kind >= 30000 AND o.kind < 40000 AND o.tag_d = i.value->>8
+    AND (o.created_at < i.value->>2 OR (o.created_at = i.value->>2 AND o.id > i.value->>0))
+    AND EXISTS (SELECT 1 FROM events n WHERE n.id = i.value->>0)`;
+var DELETED_IDS = `
+  SELECT o.id FROM json_each(?1) i CROSS JOIN events o
+  WHERE i.value->>0 IS NOT NULL AND o.id = i.value->>0 AND o.pubkey = i.value->>1 AND o.kind != 5
+  UNION ALL
+  SELECT o.id FROM json_each(?1) i CROSS JOIN events o INDEXED BY idx_events_pubkey_kind_created_at
+  WHERE i.value->>0 IS NULL AND o.pubkey = i.value->>1 AND o.kind = i.value->>2 AND o.created_at <= i.value->>4
+    AND (o.kind < 30000 OR o.tag_d = i.value->>3)`;
+var deleteByIds = /* @__PURE__ */ __name((ids) => [
+  `DELETE FROM event_tags_cache_multi WHERE event_id IN (${ids})`,
+  `DELETE FROM events WHERE id IN (${ids})`
+], "deleteByIds");
+function deletionTargets(event) {
+  const targets = [];
+  for (const [name, value] of event.tags) {
+    if (name === "e" && value !== void 0 && HEX_64.test(value)) {
+      targets.push({ id: value, pubkey: event.pubkey, kind: null, identifier: null, until: event.created_at });
+    } else if (name === "a" && value !== void 0) {
+      const [kind, pubkey, ...identifier] = value.split(":");
+      if (pubkey === event.pubkey && /^\d{1,5}$/.test(kind) && eventClass(Number(kind)) !== 0) {
+        targets.push({ id: null, pubkey, kind: Number(kind), identifier: identifier.join(":"), until: event.created_at });
+      }
+    }
+  }
+  return targets;
+}
+__name(deletionTargets, "deletionTargets");
+async function storeEvents(pending, env) {
+  const latest = /* @__PURE__ */ new Map();
+  for (const item of pending) {
+    const key = eventAddress(item.event) ?? item.event.id;
+    const current = latest.get(key);
+    if (!current || compareEvents(item.event, current.event) < 0)
+      latest.set(key, item);
+  }
+  const items = Array.from(latest.values());
+  const events = JSON.stringify(items.map((item) => toIncoming(item, true)));
+  const targets = items.filter((item) => item.event.kind === 5).flatMap((item) => deletionTargets(item.event));
+  const session = env.RELAY_DATABASE.withSession("first-primary");
+  const statements = [INSERT_EVENTS, INSERT_INDEXED_TAGS, INSERT_OTHER_TAGS].map((sql) => session.prepare(sql).bind(events));
+  if (items.some((item) => item.hash))
+    statements.push(session.prepare(INSERT_CONTENT_HASHES).bind(events));
+  if (items.some((item) => eventClass(item.event.kind) !== 0)) {
+    const replaceable = JSON.stringify(items.filter((item) => eventClass(item.event.kind) !== 0).map((item) => toIncoming(item, false)));
+    statements.push(...deleteByIds(SUPERSEDED_IDS).map((sql) => session.prepare(sql).bind(replaceable)));
+  }
+  if (targets.length > 0) {
+    const deleted = JSON.stringify(targets.map((target) => [target.id, target.pubkey, target.kind, target.identifier, target.until]));
+    statements.push(...deleteByIds(DELETED_IDS).map((sql) => session.prepare(sql).bind(deleted)));
+  }
+  await session.batch(statements);
+  const archivedTargets = targets.filter((target) => target.id !== null).map((target) => [target.id, target.pubkey]);
+  if (archivedTargets.length > 0) {
+    const archives = parseArchiveShards(await readSetting(session, "archive_shards"));
+    await Promise.all(archives.map((shard) => callArchive(shard.name, "delete", archivedTargets, env)));
+  }
+}
+__name(storeEvents, "storeEvents");
+var JSON_HEADERS = {
+  "Content-Type": "application/json",
+  "Access-Control-Allow-Origin": "*",
+  "X-Content-Type-Options": "nosniff"
+};
+var jsonResponse = /* @__PURE__ */ __name((body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { ...JSON_HEADERS, ...headers } }), "jsonResponse");
+function handleRelayInfoRequest(url) {
+  const responseInfo = {
+    ...relayInfo2,
+    limitation: {
+      ...relayInfo2.limitation,
+      max_message_length: LIMITS2.messageLength,
+      max_subscriptions: LIMITS2.subscriptions,
+      max_limit: LIMITS2.queryLimit,
+      default_limit: LIMITS2.queryLimit,
+      max_subid_length: LIMITS2.subscriptionIdLength,
+      max_event_tags: LIMITS2.eventTags,
+      max_content_length: LIMITS2.contentLength,
+      min_pow_difficulty: LIMITS2.powDifficulty,
+      created_at_upper_limit: LIMITS2.futureSeconds,
+      auth_required: AUTH_REQUIRED,
+      payment_required: PAY_TO_RELAY_ENABLED2
+    }
+  };
   if (PAY_TO_RELAY_ENABLED2) {
-    const url = new URL(request.url);
     responseInfo.payments_url = `${url.protocol}//${url.host}`;
     responseInfo.fees = {
       admission: [{ amount: RELAY_ACCESS_PRICE_SATS2 * 1e3, unit: "msats" }]
     };
   }
-  return new Response(JSON.stringify(responseInfo), {
-    status: 200,
-    headers: {
-      "Content-Type": "application/nostr+json",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "Content-Type, Accept",
-      "Access-Control-Allow-Methods": "GET"
-    }
+  return jsonResponse(responseInfo, 200, {
+    "Content-Type": "application/nostr+json",
+    "Cache-Control": "public, max-age=300",
+    "Vary": "Accept"
   });
 }
 __name(handleRelayInfoRequest, "handleRelayInfoRequest");
@@ -4319,7 +4080,7 @@ function serveLandingPage() {
   const payToRelaySection = PAY_TO_RELAY_ENABLED2 ? `
     <div class="pay-section" id="paySection">
       <p style="margin-bottom: 1rem;">Pay to access this relay:</p>
-      <button id="payButton" class="pay-button" data-npub="${relayNpub2}" data-relays="wss://relay.damus.io,wss://relay.primal.net,wss://sendit.nosflare.com" data-sats-amount="${RELAY_ACCESS_PRICE_SATS2}">
+      <button id="payButton" class="pay-button" data-npub="${relayNpub2}" data-relays="${zapRelays2.join(",")}" data-sats-amount="${RELAY_ACCESS_PRICE_SATS2}">
         <img src="https://nosflare.com/images/pwb-button-min.png" alt="Pay with Bitcoin" style="height: 60px;">
       </button>
       <p class="price-info">${RELAY_ACCESS_PRICE_SATS2.toLocaleString()} sats</p>
@@ -4622,9 +4383,25 @@ function serveLandingPage() {
             }, 500);
         });
 
+        function requestInvoicesFromRelay() {
+            const originalFetch = window.fetch.bind(window);
+            window.fetch = async (input, options) => {
+                const url = typeof input === 'string' ? new URL(input, window.location.href) : null;
+                const zapRequest = url && url.searchParams.has('amount') ? url.searchParams.get('nostr') : null;
+                if (!zapRequest) return originalFetch(input, options);
+                if (!window.nostr || JSON.parse(zapRequest).pubkey !== await window.nostr.getPublicKey()) {
+                    throw new Error('Sign in with Nostr and approve the payment request, then try again');
+                }
+                return originalFetch('/api/invoice?amount=' + url.searchParams.get('amount') + '&nostr=' + encodeURIComponent(zapRequest));
+            };
+        }
+
         async function initPayment() {
+            requestInvoicesFromRelay();
             const script = document.createElement('script');
-            script.src = 'https://cdn.jsdelivr.net/gh/Spl0itable/nosflare@main/nostr-zap.js';
+            script.src = 'https://cdn.jsdelivr.net/gh/Spl0itable/nosflare@b8bb24acdbeea674ebfad19447fd384b561c89a5/nostr-zap.js';
+            script.integrity = 'sha384-SumdwI2P8UFImJGgCitUM/2DhMB71Oe2TJ/4clwgYUM+4wVcxjFGNp6zdrJxfVNW';
+            script.crossOrigin = 'anonymous';
             script.onload = () => {
                 if (window.nostrZap) {
                     window.nostrZap.initTargets('#payButton');
@@ -4650,7 +4427,7 @@ function serveLandingPage() {
         }
         ` : ""}
     </script>
-    ${PAY_TO_RELAY_ENABLED2 ? '<script src="https://unpkg.com/nostr-login@latest/dist/unpkg.js" data-perms="sign_event:1" data-methods="connect,extension,local" data-dark-mode="true"></script>' : ""}
+    ${PAY_TO_RELAY_ENABLED2 ? '<script src="https://unpkg.com/nostr-login@1.7.12/dist/unpkg.js" integrity="sha384-pRVGG5v+lZWr+RZdYqqo2EKY77aRftK5wrToZpRAe4Yv4fBfUVsXRLj9FgySs1Zg" crossorigin="anonymous" data-perms="sign_event:1" data-methods="connect,extension,local" data-dark-mode="true"></script>' : ""}
 </body>
 </html>
   `;
@@ -4658,1546 +4435,1830 @@ function serveLandingPage() {
     status: 200,
     headers: {
       "Content-Type": "text/html;charset=UTF-8",
-      "Cache-Control": "public, max-age=3600"
+      "Cache-Control": "public, max-age=3600",
+      "Vary": "Accept",
+      "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "strict-origin-when-cross-origin"
     }
   });
 }
 __name(serveLandingPage, "serveLandingPage");
 async function serveFavicon() {
-  const response = await fetch(relayInfo2.icon);
-  if (response.ok) {
-    const headers = new Headers(response.headers);
-    headers.set("Cache-Control", "max-age=3600");
-    return new Response(response.body, {
-      status: response.status,
-      headers
-    });
+  const response = await fetch(relayInfo2.icon, { signal: AbortSignal.timeout(5e3) });
+  const type = response.headers.get("Content-Type") ?? "";
+  if (!response.ok || !type.startsWith("image/")) {
+    await response.body?.cancel();
+    return new Response(null, { status: 404 });
   }
-  return new Response(null, { status: 404 });
+  return new Response(response.body, {
+    headers: {
+      "Content-Type": type,
+      "Cache-Control": "public, max-age=86400",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
 }
 __name(serveFavicon, "serveFavicon");
 function handleNIP05Request(url) {
   const name = url.searchParams.get("name");
-  if (!name) {
-    return new Response(JSON.stringify({ error: "Missing 'name' parameter" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" }
-    });
-  }
-  const pubkey = nip05Users2[name.toLowerCase()];
-  if (!pubkey) {
-    return new Response(JSON.stringify({ error: "User not found" }), {
-      status: 404,
-      headers: { "Content-Type": "application/json" }
-    });
-  }
-  const response = {
-    names: { [name]: pubkey },
-    relays: { [pubkey]: [] }
-  };
-  return new Response(JSON.stringify(response), {
-    status: 200,
-    headers: {
-      "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*"
-    }
-  });
+  if (!name)
+    return jsonResponse({ error: "Missing 'name' parameter" }, 400);
+  const pubkey = findName(nip05Users2, name);
+  if (!pubkey)
+    return jsonResponse({ error: "User not found" }, 404);
+  return jsonResponse({ names: { [name]: pubkey }, relays: { [pubkey]: [`wss://${url.host}`] } });
 }
 __name(handleNIP05Request, "handleNIP05Request");
-async function handleCheckPayment(request, env) {
-  const url = new URL(request.url);
-  const pubkey = url.searchParams.get("pubkey");
-  if (!pubkey) {
-    return new Response(JSON.stringify({ error: "Missing pubkey" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" }
-    });
+async function handleCheckPayment(url, env) {
+  const pubkey = url.searchParams.get("pubkey") ?? "";
+  if (!HEX_64.test(pubkey))
+    return jsonResponse({ error: "Invalid pubkey" }, 400);
+  try {
+    return jsonResponse({ paid: await confirmPayment(pubkey, env) }, 200, { "Cache-Control": "no-store" });
+  } catch (error) {
+    console.error("Payment lookup failed:", error);
+    return jsonResponse({ error: "Unable to verify payment status" }, 503);
   }
-  const paid = await hasPaidForRelay(pubkey, env);
-  if (paid === null) {
-    return new Response(JSON.stringify({ error: "Unable to verify payment status" }), {
-      status: 503,
-      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
-    });
-  }
-  return new Response(JSON.stringify({ paid }), {
-    status: 200,
-    headers: {
-      "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*"
-    }
-  });
 }
 __name(handleCheckPayment, "handleCheckPayment");
-async function handlePaymentNotification(request, env) {
-  if (request.method !== "POST") {
-    return new Response("Method not allowed", { status: 405 });
-  }
+async function handlePaymentNotification(request, url, env) {
+  const pubkey = url.searchParams.get("npub") ?? "";
+  if (!HEX_64.test(pubkey))
+    return jsonResponse({ error: "Invalid pubkey" }, 400);
+  if (!canRequestPayment(request))
+    return jsonResponse({ success: false, message: "Too many requests, try again in a minute" }, 429);
   try {
-    const url = new URL(request.url);
-    const pubkey = url.searchParams.get("npub");
-    if (!pubkey) {
-      return new Response(JSON.stringify({ error: "Missing pubkey" }), {
-        status: 400,
-        headers: {
-          "Content-Type": "application/json",
-          "Access-Control-Allow-Origin": "*"
-        }
-      });
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt > 0)
+        await delay(3e3);
+      if (await confirmPayment(pubkey, env))
+        return jsonResponse({ success: true, message: "Payment recorded successfully" });
     }
-    const success = await savePaidPubkey(pubkey, env);
-    return new Response(JSON.stringify({
-      success,
-      message: success ? "Payment recorded successfully" : "Failed to save payment"
-    }), {
-      status: success ? 200 : 500,
-      headers: {
-        "Content-Type": "application/json",
-        "Access-Control-Allow-Origin": "*"
-      }
-    });
+    return jsonResponse({ success: false, message: "No matching payment was found yet" }, 402);
   } catch (error) {
-    console.error("Error processing payment notification:", error);
-    return new Response(JSON.stringify({ error: "Invalid request" }), {
-      status: 400,
-      headers: {
-        "Content-Type": "application/json",
-        "Access-Control-Allow-Origin": "*"
-      }
-    });
+    console.error("Payment verification failed:", error);
+    return jsonResponse({ success: false, message: "Payment could not be verified, try again shortly" }, 503);
   }
 }
 __name(handlePaymentNotification, "handlePaymentNotification");
-async function getOptimalDO(cf, env, url) {
-  const continent = cf?.continent || "NA";
-  const country = cf?.country || "US";
-  const region = cf?.region || "unknown";
-  const colo = cf?.colo || "unknown";
-  console.log(`User location: continent=${continent}, country=${country}, region=${region}, colo=${colo}`);
-  const ALL_ENDPOINTS = [
-    { name: "relay-WNAM-primary", hint: "wnam" },
-    { name: "relay-ENAM-primary", hint: "enam" },
-    { name: "relay-WEUR-primary", hint: "weur" },
-    { name: "relay-EEUR-primary", hint: "eeur" },
-    { name: "relay-APAC-primary", hint: "apac" },
-    { name: "relay-OC-primary", hint: "oc" },
-    { name: "relay-SAM-primary", hint: "sam" },
-    { name: "relay-AFR-primary", hint: "afr" },
-    { name: "relay-ME-primary", hint: "me" }
-  ];
-  const countryToHint = {
-    // North America
-    "US": "enam",
-    "CA": "enam",
-    "MX": "wnam",
-    // Central America & Caribbean (route to WNAM)
-    "GT": "wnam",
-    "BZ": "wnam",
-    "SV": "wnam",
-    "HN": "wnam",
-    "NI": "wnam",
-    "CR": "wnam",
-    "PA": "wnam",
-    "CU": "wnam",
-    "DO": "wnam",
-    "HT": "wnam",
-    "JM": "wnam",
-    "PR": "wnam",
-    "TT": "wnam",
-    "BB": "wnam",
-    // South America
-    "BR": "sam",
-    "AR": "sam",
-    "CL": "sam",
-    "CO": "sam",
-    "PE": "sam",
-    "VE": "sam",
-    "EC": "sam",
-    "BO": "sam",
-    "PY": "sam",
-    "UY": "sam",
-    "GY": "sam",
-    "SR": "sam",
-    "GF": "sam",
-    // Western Europe
-    "GB": "weur",
-    "FR": "weur",
-    "DE": "weur",
-    "ES": "weur",
-    "IT": "weur",
-    "NL": "weur",
-    "BE": "weur",
-    "CH": "weur",
-    "AT": "weur",
-    "PT": "weur",
-    "IE": "weur",
-    "LU": "weur",
-    "MC": "weur",
-    "AD": "weur",
-    "SM": "weur",
-    "VA": "weur",
-    "LI": "weur",
-    "MT": "weur",
-    // Nordic countries (route to WEUR)
-    "SE": "weur",
-    "NO": "weur",
-    "DK": "weur",
-    "FI": "weur",
-    "IS": "weur",
-    // Eastern Europe
-    "PL": "eeur",
-    "RU": "eeur",
-    "UA": "eeur",
-    "RO": "eeur",
-    "CZ": "eeur",
-    "HU": "eeur",
-    "GR": "eeur",
-    "BG": "eeur",
-    "SK": "eeur",
-    "HR": "eeur",
-    "RS": "eeur",
-    "SI": "eeur",
-    "BA": "eeur",
-    "AL": "eeur",
-    "MK": "eeur",
-    "ME": "eeur",
-    "XK": "eeur",
-    "BY": "eeur",
-    "MD": "eeur",
-    "LT": "eeur",
-    "LV": "eeur",
-    "EE": "eeur",
-    "CY": "eeur",
-    // Asia-Pacific
-    "JP": "apac",
-    "CN": "apac",
-    "KR": "apac",
-    "IN": "apac",
-    "SG": "apac",
-    "TH": "apac",
-    "ID": "apac",
-    "MY": "apac",
-    "VN": "apac",
-    "PH": "apac",
-    "TW": "apac",
-    "HK": "apac",
-    "MO": "apac",
-    "KH": "apac",
-    "LA": "apac",
-    "MM": "apac",
-    "BD": "apac",
-    "LK": "apac",
-    "NP": "apac",
-    "BT": "apac",
-    "MV": "apac",
-    "PK": "apac",
-    "AF": "apac",
-    "MN": "apac",
-    "KP": "apac",
-    "BN": "apac",
-    "TL": "apac",
-    "PG": "apac",
-    "FJ": "apac",
-    "SB": "apac",
-    "VU": "apac",
-    "NC": "apac",
-    "PF": "apac",
-    "WS": "apac",
-    "TO": "apac",
-    "KI": "apac",
-    "PW": "apac",
-    "MH": "apac",
-    "FM": "apac",
-    "NR": "apac",
-    "TV": "apac",
-    "CK": "apac",
-    "NU": "apac",
-    "TK": "apac",
-    "GU": "apac",
-    "MP": "apac",
-    "AS": "apac",
-    // Oceania
-    "AU": "oc",
-    "NZ": "oc",
-    // Middle East
-    "AE": "me",
-    "SA": "me",
-    "IL": "me",
-    "TR": "me",
-    "EG": "me",
-    "IQ": "me",
-    "IR": "me",
-    "SY": "me",
-    "JO": "me",
-    "LB": "me",
-    "KW": "me",
-    "QA": "me",
-    "BH": "me",
-    "OM": "me",
-    "YE": "me",
-    "PS": "me",
-    "GE": "me",
-    "AM": "me",
-    "AZ": "me",
-    // Africa
-    "ZA": "afr",
-    "NG": "afr",
-    "KE": "afr",
-    "MA": "afr",
-    "TN": "afr",
-    "DZ": "afr",
-    "LY": "afr",
-    "ET": "afr",
-    "GH": "afr",
-    "TZ": "afr",
-    "UG": "afr",
-    "SD": "afr",
-    "AO": "afr",
-    "MZ": "afr",
-    "MG": "afr",
-    "CM": "afr",
-    "CI": "afr",
-    "NE": "afr",
-    "BF": "afr",
-    "ML": "afr",
-    "MW": "afr",
-    "ZM": "afr",
-    "SN": "afr",
-    "SO": "afr",
-    "TD": "afr",
-    "ZW": "afr",
-    "GN": "afr",
-    "RW": "afr",
-    "BJ": "afr",
-    "BI": "afr",
-    "TG": "afr",
-    "SL": "afr",
-    "LR": "afr",
-    "MR": "afr",
-    "CF": "afr",
-    "ER": "afr",
-    "GM": "afr",
-    "BW": "afr",
-    "NA": "afr",
-    "GA": "afr",
-    "LS": "afr",
-    "GW": "afr",
-    "GQ": "afr",
-    "MU": "afr",
-    "SZ": "afr",
-    "DJ": "afr",
-    "KM": "afr",
-    "CV": "afr",
-    "SC": "afr",
-    "ST": "afr",
-    "SS": "afr",
-    "EH": "afr",
-    "CG": "afr",
-    "CD": "afr",
-    // Central Asia (route to APAC)
-    "KZ": "apac",
-    "UZ": "apac",
-    "TM": "apac",
-    "TJ": "apac",
-    "KG": "apac"
-  };
-  const usStateToHint = {
-    // Western states -> WNAM
-    "California": "wnam",
-    "Oregon": "wnam",
-    "Washington": "wnam",
-    "Nevada": "wnam",
-    "Arizona": "wnam",
-    "Utah": "wnam",
-    "Idaho": "wnam",
-    "Montana": "wnam",
-    "Wyoming": "wnam",
-    "Colorado": "wnam",
-    "New Mexico": "wnam",
-    "Alaska": "wnam",
-    "Hawaii": "wnam",
-    // Eastern states -> ENAM
-    "New York": "enam",
-    "Florida": "enam",
-    "Texas": "enam",
-    "Illinois": "enam",
-    "Georgia": "enam",
-    "Pennsylvania": "enam",
-    "Ohio": "enam",
-    "Michigan": "enam",
-    "North Carolina": "enam",
-    "Virginia": "enam",
-    "Massachusetts": "enam",
-    "New Jersey": "enam",
-    "Maryland": "enam",
-    "Connecticut": "enam",
-    "Maine": "enam",
-    "New Hampshire": "enam",
-    "Vermont": "enam",
-    "Rhode Island": "enam",
-    "South Carolina": "enam",
-    "Tennessee": "enam",
-    "Alabama": "enam",
-    "Mississippi": "enam",
-    "Louisiana": "enam",
-    "Arkansas": "enam",
-    "Missouri": "enam",
-    "Iowa": "enam",
-    "Minnesota": "enam",
-    "Wisconsin": "enam",
-    "Indiana": "enam",
-    "Kentucky": "enam",
-    "West Virginia": "enam",
-    "Delaware": "enam",
-    "Oklahoma": "enam",
-    "Kansas": "enam",
-    "Nebraska": "enam",
-    "South Dakota": "enam",
-    "North Dakota": "enam",
-    // DC
-    "District of Columbia": "enam"
-  };
-  const continentToHint = {
-    "NA": "enam",
-    "SA": "sam",
-    "EU": "weur",
-    "AS": "apac",
-    "AF": "afr",
-    "OC": "oc"
-  };
-  let bestHint;
-  if (country === "US" && region && region !== "unknown") {
-    bestHint = usStateToHint[region] || "enam";
-  } else {
-    bestHint = countryToHint[country] || continentToHint[continent] || "enam";
-  }
-  const primaryEndpoint = ALL_ENDPOINTS.find((ep) => ep.hint === bestHint) || ALL_ENDPOINTS[1];
-  const orderedEndpoints = [
-    primaryEndpoint,
-    ...ALL_ENDPOINTS.filter((ep) => ep.name !== primaryEndpoint.name)
-  ];
-  for (const endpoint of orderedEndpoints) {
-    try {
-      const id2 = env.RELAY_WEBSOCKET.idFromName(endpoint.name);
-      const stub2 = env.RELAY_WEBSOCKET.get(id2, { locationHint: endpoint.hint });
-      console.log(`Connected to DO: ${endpoint.name} (hint: ${endpoint.hint})`);
-      return { stub: stub2, doName: endpoint.name };
-    } catch (error) {
-      console.log(`Failed to connect to ${endpoint.name}: ${error}`);
-    }
-  }
-  const fallback = ALL_ENDPOINTS[1];
-  const id = env.RELAY_WEBSOCKET.idFromName(fallback.name);
-  const stub = env.RELAY_WEBSOCKET.get(id, { locationHint: fallback.hint });
-  console.log(`Fallback to DO: ${fallback.name} (hint: ${fallback.hint})`);
-  return { stub, doName: fallback.name };
-}
-__name(getOptimalDO, "getOptimalDO");
-async function getDatabaseSizeBytes(session) {
+async function handleInvoiceRequest(request, url, env) {
+  if (!canRequestPayment(request))
+    return jsonResponse({ status: "ERROR", reason: "Too many requests, try again in a minute" }, 429);
   try {
-    const result = await session.prepare("SELECT 1").run();
-    const sizeAfter = result.meta?.size_after;
-    if (typeof sizeAfter === "number" && sizeAfter > 0) {
-      return sizeAfter;
-    }
-    return 0;
+    const invoice = await createInvoice(url, env);
+    return invoice ? jsonResponse({ pr: invoice, routes: [] }, 200, { "Cache-Control": "no-store" }) : jsonResponse({ status: "ERROR", reason: "Invalid payment request" }, 400);
   } catch (error) {
-    console.error("Error getting database size:", error);
-    return 0;
+    console.error("Invoice request failed:", error);
+    return jsonResponse({ status: "ERROR", reason: "An invoice could not be created, try again shortly" }, 503);
   }
+}
+__name(handleInvoiceRequest, "handleInvoiceRequest");
+var REGIONS = ["wnam", "enam", "weur", "eeur", "apac", "oc", "sam", "afr", "me"];
+var shardName = /* @__PURE__ */ __name((region, index) => `relay-${region.toUpperCase()}-${index === 0 ? "primary" : `overflow-${index}`}`, "shardName");
+function getShard(name, env) {
+  const region = name.split("-")[1].toLowerCase();
+  return env.RELAY_WEBSOCKET.get(env.RELAY_WEBSOCKET.idFromName(name), { locationHint: region });
+}
+__name(getShard, "getShard");
+var countryToHint = {
+  // North America
+  "US": "enam",
+  "CA": "enam",
+  "MX": "wnam",
+  // Central America & Caribbean (route to WNAM)
+  "GT": "wnam",
+  "BZ": "wnam",
+  "SV": "wnam",
+  "HN": "wnam",
+  "NI": "wnam",
+  "CR": "wnam",
+  "PA": "wnam",
+  "CU": "wnam",
+  "DO": "wnam",
+  "HT": "wnam",
+  "JM": "wnam",
+  "PR": "wnam",
+  "TT": "wnam",
+  "BB": "wnam",
+  // South America
+  "BR": "sam",
+  "AR": "sam",
+  "CL": "sam",
+  "CO": "sam",
+  "PE": "sam",
+  "VE": "sam",
+  "EC": "sam",
+  "BO": "sam",
+  "PY": "sam",
+  "UY": "sam",
+  "GY": "sam",
+  "SR": "sam",
+  "GF": "sam",
+  // Western Europe
+  "GB": "weur",
+  "FR": "weur",
+  "DE": "weur",
+  "ES": "weur",
+  "IT": "weur",
+  "NL": "weur",
+  "BE": "weur",
+  "CH": "weur",
+  "AT": "weur",
+  "PT": "weur",
+  "IE": "weur",
+  "LU": "weur",
+  "MC": "weur",
+  "AD": "weur",
+  "SM": "weur",
+  "VA": "weur",
+  "LI": "weur",
+  "MT": "weur",
+  // Nordic countries (route to WEUR)
+  "SE": "weur",
+  "NO": "weur",
+  "DK": "weur",
+  "FI": "weur",
+  "IS": "weur",
+  // Eastern Europe
+  "PL": "eeur",
+  "RU": "eeur",
+  "UA": "eeur",
+  "RO": "eeur",
+  "CZ": "eeur",
+  "HU": "eeur",
+  "GR": "eeur",
+  "BG": "eeur",
+  "SK": "eeur",
+  "HR": "eeur",
+  "RS": "eeur",
+  "SI": "eeur",
+  "BA": "eeur",
+  "AL": "eeur",
+  "MK": "eeur",
+  "ME": "eeur",
+  "XK": "eeur",
+  "BY": "eeur",
+  "MD": "eeur",
+  "LT": "eeur",
+  "LV": "eeur",
+  "EE": "eeur",
+  "CY": "eeur",
+  // Asia-Pacific
+  "JP": "apac",
+  "CN": "apac",
+  "KR": "apac",
+  "IN": "apac",
+  "SG": "apac",
+  "TH": "apac",
+  "ID": "apac",
+  "MY": "apac",
+  "VN": "apac",
+  "PH": "apac",
+  "TW": "apac",
+  "HK": "apac",
+  "MO": "apac",
+  "KH": "apac",
+  "LA": "apac",
+  "MM": "apac",
+  "BD": "apac",
+  "LK": "apac",
+  "NP": "apac",
+  "BT": "apac",
+  "MV": "apac",
+  "PK": "apac",
+  "AF": "apac",
+  "MN": "apac",
+  "KP": "apac",
+  "BN": "apac",
+  "TL": "apac",
+  "PG": "apac",
+  "FJ": "apac",
+  "SB": "apac",
+  "VU": "apac",
+  "NC": "apac",
+  "PF": "apac",
+  "WS": "apac",
+  "TO": "apac",
+  "KI": "apac",
+  "PW": "apac",
+  "MH": "apac",
+  "FM": "apac",
+  "NR": "apac",
+  "TV": "apac",
+  "CK": "apac",
+  "NU": "apac",
+  "TK": "apac",
+  "GU": "apac",
+  "MP": "apac",
+  "AS": "apac",
+  // Oceania
+  "AU": "oc",
+  "NZ": "oc",
+  // Middle East
+  "AE": "me",
+  "SA": "me",
+  "IL": "me",
+  "TR": "me",
+  "EG": "me",
+  "IQ": "me",
+  "IR": "me",
+  "SY": "me",
+  "JO": "me",
+  "LB": "me",
+  "KW": "me",
+  "QA": "me",
+  "BH": "me",
+  "OM": "me",
+  "YE": "me",
+  "PS": "me",
+  "GE": "me",
+  "AM": "me",
+  "AZ": "me",
+  // Africa
+  "ZA": "afr",
+  "NG": "afr",
+  "KE": "afr",
+  "MA": "afr",
+  "TN": "afr",
+  "DZ": "afr",
+  "LY": "afr",
+  "ET": "afr",
+  "GH": "afr",
+  "TZ": "afr",
+  "UG": "afr",
+  "SD": "afr",
+  "AO": "afr",
+  "MZ": "afr",
+  "MG": "afr",
+  "CM": "afr",
+  "CI": "afr",
+  "NE": "afr",
+  "BF": "afr",
+  "ML": "afr",
+  "MW": "afr",
+  "ZM": "afr",
+  "SN": "afr",
+  "SO": "afr",
+  "TD": "afr",
+  "ZW": "afr",
+  "GN": "afr",
+  "RW": "afr",
+  "BJ": "afr",
+  "BI": "afr",
+  "TG": "afr",
+  "SL": "afr",
+  "LR": "afr",
+  "MR": "afr",
+  "CF": "afr",
+  "ER": "afr",
+  "GM": "afr",
+  "BW": "afr",
+  "NA": "afr",
+  "GA": "afr",
+  "LS": "afr",
+  "GW": "afr",
+  "GQ": "afr",
+  "MU": "afr",
+  "SZ": "afr",
+  "DJ": "afr",
+  "KM": "afr",
+  "CV": "afr",
+  "SC": "afr",
+  "ST": "afr",
+  "SS": "afr",
+  "EH": "afr",
+  "CG": "afr",
+  "CD": "afr",
+  // Central Asia (route to APAC)
+  "KZ": "apac",
+  "UZ": "apac",
+  "TM": "apac",
+  "TJ": "apac",
+  "KG": "apac"
+};
+var usStateToHint = {
+  // Western states -> WNAM
+  "California": "wnam",
+  "Oregon": "wnam",
+  "Washington": "wnam",
+  "Nevada": "wnam",
+  "Arizona": "wnam",
+  "Utah": "wnam",
+  "Idaho": "wnam",
+  "Montana": "wnam",
+  "Wyoming": "wnam",
+  "Colorado": "wnam",
+  "New Mexico": "wnam",
+  "Alaska": "wnam",
+  "Hawaii": "wnam",
+  // Eastern states -> ENAM
+  "New York": "enam",
+  "Florida": "enam",
+  "Texas": "enam",
+  "Illinois": "enam",
+  "Georgia": "enam",
+  "Pennsylvania": "enam",
+  "Ohio": "enam",
+  "Michigan": "enam",
+  "North Carolina": "enam",
+  "Virginia": "enam",
+  "Massachusetts": "enam",
+  "New Jersey": "enam",
+  "Maryland": "enam",
+  "Connecticut": "enam",
+  "Maine": "enam",
+  "New Hampshire": "enam",
+  "Vermont": "enam",
+  "Rhode Island": "enam",
+  "South Carolina": "enam",
+  "Tennessee": "enam",
+  "Alabama": "enam",
+  "Mississippi": "enam",
+  "Louisiana": "enam",
+  "Arkansas": "enam",
+  "Missouri": "enam",
+  "Iowa": "enam",
+  "Minnesota": "enam",
+  "Wisconsin": "enam",
+  "Indiana": "enam",
+  "Kentucky": "enam",
+  "West Virginia": "enam",
+  "Delaware": "enam",
+  "Oklahoma": "enam",
+  "Kansas": "enam",
+  "Nebraska": "enam",
+  "South Dakota": "enam",
+  "North Dakota": "enam",
+  // DC
+  "District of Columbia": "enam"
+};
+var continentToHint = {
+  "NA": "enam",
+  "SA": "sam",
+  "EU": "weur",
+  "AS": "apac",
+  "AF": "afr",
+  "OC": "oc"
+};
+function selectRegion(cf) {
+  const country = cf?.country ?? "US";
+  if (country === "US")
+    return usStateToHint[cf?.region] ?? "enam";
+  return countryToHint[country] ?? continentToHint[cf?.continent] ?? "enam";
+}
+__name(selectRegion, "selectRegion");
+var openShards = /* @__PURE__ */ new Map();
+async function connectWebSocket(request, url, env) {
+  const region = selectRegion(request.cf);
+  const hint = openShards.get(region);
+  const first = hint && hint.expires > Date.now() ? hint.index : 0;
+  for (let step = 0; step <= MAX_OVERFLOW_SHARDS2; step++) {
+    const index = (first + step) % (MAX_OVERFLOW_SHARDS2 + 1);
+    const name = shardName(region, index);
+    const target = new URL("https://internal/connect");
+    target.searchParams.set("name", name);
+    target.searchParams.set("host", url.host);
+    const response = await getShard(name, env).fetch(new Request(target, request));
+    if (response.status !== 503) {
+      if (index !== first || !hint)
+        openShards.set(region, { index, expires: Date.now() + 6e4 });
+      return response;
+    }
+  }
+  return new Response("Relay is at capacity, try again shortly", { status: 503, headers: { "Retry-After": "30" } });
+}
+__name(connectWebSocket, "connectWebSocket");
+async function getDatabaseSizeBytes(session) {
+  const result = await session.prepare("SELECT 1").run();
+  return result.meta?.size_after ?? 0;
 }
 __name(getDatabaseSizeBytes, "getDatabaseSizeBytes");
-async function pruneOldEvents(session, targetSizeBytes) {
-  let totalEventsDeleted = 0;
-  let currentSize = await getDatabaseSizeBytes(session);
-  console.log(`Starting database pruning. Current size: ${(currentSize / (1024 * 1024 * 1024)).toFixed(2)} GB, Target: ${(targetSizeBytes / (1024 * 1024 * 1024)).toFixed(2)} GB`);
-  const protectedKindsArray = Array.from(pruneProtectedKinds2);
-  const protectedKindsClause = protectedKindsArray.length > 0 ? `AND kind NOT IN (${protectedKindsArray.join(",")})` : "";
-  while (currentSize > targetSizeBytes) {
-    const oldestEvents = await session.prepare(`
-      SELECT id FROM events
-      WHERE 1=1 ${protectedKindsClause}
-      ORDER BY created_at ASC
-      LIMIT ?
-    `).bind(DB_PRUNE_BATCH_SIZE2).all();
-    if (!oldestEvents.results || oldestEvents.results.length === 0) {
-      console.log("No more events eligible for pruning");
-      break;
+async function deleteEvents(ids, session) {
+  const list = JSON.stringify(ids);
+  const [, deleted] = await session.batch([
+    session.prepare("DELETE FROM event_tags_cache_multi WHERE event_id IN (SELECT value FROM json_each(?))").bind(list),
+    session.prepare("DELETE FROM events WHERE id IN (SELECT value FROM json_each(?)) RETURNING id").bind(list)
+  ]);
+  return new Set(deleted.results.map((row) => row.id));
+}
+__name(deleteEvents, "deleteEvents");
+async function readOldestEvents(condition, from, session) {
+  const size = "OCTET_LENGTH(content) + OCTET_LENGTH(tags) + 300";
+  const result = await session.prepare(`
+    SELECT id, pubkey, created_at, kind, tags, content, sig, total FROM (
+      SELECT id, pubkey, created_at, kind, tags, content, sig, ${size} AS size,
+        SUM(${size}) OVER (ORDER BY created_at, id ROWS UNBOUNDED PRECEDING) AS total
+      FROM events WHERE rowid IN (
+        SELECT rowid FROM events INDEXED BY idx_events_created_at WHERE created_at >= ? AND ${condition} ORDER BY created_at LIMIT ?
+      )
+    ) WHERE total - size < ? ORDER BY created_at, id
+  `).bind(from, Math.max(1, Math.min(DB_PRUNE_BATCH_SIZE2, 2e3)), MAX_RESULT_BYTES / 2).all();
+  return result.results;
+}
+__name(readOldestEvents, "readOldestEvents");
+var ARCHIVE_SHARD_BYTES = ARCHIVE_SHARD_SIZE_GB2 * GIGABYTE;
+var ARCHIVE_LIMIT_BYTES = Math.min(ARCHIVE_SHARD_BYTES * 1.15, 9.5 * GIGABYTE);
+function assignArchiveShard(shards, createdAt) {
+  const active = shards[shards.length - 1];
+  const add = /* @__PURE__ */ __name((from, to) => {
+    const shard = { name: `archive-${shards.length + 1}`, from, to, min: createdAt, max: createdAt, bytes: 0 };
+    shards.push(shard);
+    return shard;
+  }, "add");
+  if (!active)
+    return add(0, null);
+  const covers = /* @__PURE__ */ __name((shard) => createdAt >= shard.from && (shard.to === null || createdAt < shard.to), "covers");
+  const writable = shards.find((shard) => covers(shard) && shard.bytes < (shard.to === null ? ARCHIVE_SHARD_BYTES : ARCHIVE_LIMIT_BYTES));
+  if (writable)
+    return writable;
+  const open = shards.find((shard) => shard.to === null);
+  if (!covers(open) || createdAt <= open.max) {
+    const full = shards.find(covers);
+    return add(full.from, full.to ?? full.max + 1);
+  }
+  open.to = open.max + 1;
+  return add(open.to, null);
+}
+__name(assignArchiveShard, "assignArchiveShard");
+async function archiveEvents(rows, shards, session, env) {
+  const groups = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    const shard = assignArchiveShard(shards, row.created_at);
+    shard.min = Math.min(shard.min, row.created_at);
+    shard.max = Math.max(shard.max, row.created_at);
+    groups.set(shard, [...groups.get(shard) ?? [], row]);
+  }
+  await writeSetting(session, "archive_shards", JSON.stringify(shards));
+  for (const [shard, group] of groups) {
+    const { bytes } = await callArchive(shard.name, "append", group, env);
+    shard.bytes = bytes;
+  }
+  const moved = await deleteEvents(rows.map((row) => row.id), session);
+  for (const [shard, group] of groups) {
+    const withdrawn = group.filter((row) => !moved.has(row.id)).map((row) => [row.id, row.pubkey]);
+    if (withdrawn.length > 0)
+      await callArchive(shard.name, "delete", withdrawn, env);
+  }
+}
+__name(archiveEvents, "archiveEvents");
+async function reduceDatabase(session, env) {
+  const target = DB_PRUNE_TARGET_GB2 * GIGABYTE;
+  const deadline = Date.now() + 10 * 60 * 1e3;
+  let size = await getDatabaseSizeBytes(session);
+  if (size < DB_SIZE_THRESHOLD_GB2 * GIGABYTE)
+    return;
+  const reduce = /* @__PURE__ */ __name(async (condition, remove) => {
+    for (let from = 0; size > target && Date.now() < deadline; ) {
+      const rows = await readOldestEvents(condition, from, session);
+      if (rows.length === 0)
+        return;
+      await remove(rows);
+      from = rows[rows.length - 1].created_at;
+      size = await getDatabaseSizeBytes(session);
     }
-    const eventIds = oldestEvents.results.map((row) => row.id);
-    const placeholders = eventIds.map(() => "?").join(",");
-    const pruneResults = await session.batch([
-      session.prepare(`DELETE FROM event_tags_cache_multi WHERE event_id IN (${placeholders})`).bind(...eventIds),
-      session.prepare(`DELETE FROM events WHERE id IN (${placeholders})`).bind(...eventIds)
-    ]);
-    const deletedCount = pruneResults[1]?.meta?.changes || eventIds.length;
-    totalEventsDeleted += deletedCount;
-    console.log(`Pruned ${deletedCount} events (total: ${totalEventsDeleted})`);
-    currentSize = await getDatabaseSizeBytes(session);
-    console.log(`Current database size: ${(currentSize / (1024 * 1024 * 1024)).toFixed(2)} GB`);
-    if (totalEventsDeleted >= 1e5) {
-      console.log("Reached maximum pruning limit for this run (100,000 events)");
-      break;
+  }, "reduce");
+  if (DB_ARCHIVE_ENABLED2) {
+    const shards = parseArchiveShards(await readSetting(session, "archive_shards"));
+    try {
+      await reduce(ARCHIVABLE_SQL, (rows) => archiveEvents(rows, shards, session, env));
+    } catch (error) {
+      if (!(error instanceof ArchiveUnsupportedError))
+        throw error;
+      await session.prepare(`DELETE FROM system_config WHERE key = 'archive_shards'`).run();
+      console.error("Archiving is unavailable, falling back to pruning:", error);
     }
   }
-  return { eventsDeleted: totalEventsDeleted, finalSizeBytes: currentSize };
+  if (DB_PRUNING_ENABLED2) {
+    const kinds = [5, ...pruneProtectedKinds2].join(", ");
+    await reduce(`kind NOT IN (${kinds})`, (rows) => deleteEvents(rows.map((row) => row.id), session));
+  }
+  console.log(`Database reduced to ${(size / GIGABYTE).toFixed(2)} GB`);
 }
-__name(pruneOldEvents, "pruneOldEvents");
+__name(reduceDatabase, "reduceDatabase");
+async function removeExpiredEvents(session) {
+  for (let round = 0; round < 100; round++) {
+    const expired = await session.prepare(`
+      SELECT DISTINCT event_id AS id FROM tags INDEXED BY idx_tags_name_value_event
+      WHERE tag_name = 'expiration' AND tag_value GLOB '[0-9]*' AND CAST(tag_value AS INTEGER) <= ? LIMIT 1000
+    `).bind(unixTime()).all();
+    if (expired.results.length === 0)
+      return;
+    await deleteEvents(expired.results.map((row) => row.id), session);
+  }
+}
+__name(removeExpiredEvents, "removeExpiredEvents");
 var relay_worker_default = {
   async fetch(request, env, ctx) {
     try {
       const url = new URL(request.url);
-      if (request.method === "POST" && url.searchParams.has("notify-zap") && PAY_TO_RELAY_ENABLED2) {
-        return await handlePaymentNotification(request, env);
+      if (request.method === "OPTIONS") {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Headers": "*",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Max-Age": "86400"
+          }
+        });
       }
-      if (url.pathname === "/api/check-payment" && PAY_TO_RELAY_ENABLED2) {
-        return await handleCheckPayment(request, env);
+      if (PAY_TO_RELAY_ENABLED2 && request.method === "POST" && url.searchParams.has("notify-zap")) {
+        return await handlePaymentNotification(request, url, env);
       }
-      if (url.pathname === "/") {
-        if (request.headers.get("Upgrade") === "websocket") {
-          const cf = request.cf;
-          const { stub, doName } = await getOptimalDO(cf, env, url);
-          const newUrl = new URL(request.url);
-          newUrl.searchParams.set("region", cf?.region || "unknown");
-          newUrl.searchParams.set("colo", cf?.colo || "unknown");
-          newUrl.searchParams.set("continent", cf?.continent || "unknown");
-          newUrl.searchParams.set("country", cf?.country || "unknown");
-          newUrl.searchParams.set("doName", doName);
-          return stub.fetch(new Request(newUrl, request));
-        } else if (request.headers.get("Accept") === "application/nostr+json") {
-          return handleRelayInfoRequest(request);
-        } else {
-          ctx.waitUntil(
-            initializeDatabase(env.RELAY_DATABASE).catch((e) => console.error("DB init error:", e))
-          );
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return new Response("Method not allowed", { status: 405, headers: { "Allow": "GET, HEAD, POST, OPTIONS" } });
+      }
+      if (PAY_TO_RELAY_ENABLED2 && url.pathname === "/api/check-payment") {
+        return await handleCheckPayment(url, env);
+      }
+      if (PAY_TO_RELAY_ENABLED2 && url.pathname === "/api/invoice") {
+        return await handleInvoiceRequest(request, url, env);
+      }
+      switch (url.pathname) {
+        case "/":
+          if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+            return await connectWebSocket(request, url, env);
+          }
+          if (request.headers.get("Accept")?.includes("application/nostr+json")) {
+            return handleRelayInfoRequest(url);
+          }
+          ctx.waitUntil(ensureDatabase(env).catch((error) => console.error("Database initialization failed:", error)));
           return serveLandingPage();
-        }
-      } else if (url.pathname === "/.well-known/nostr.json") {
-        return handleNIP05Request(url);
-      } else if (url.pathname === "/favicon.ico") {
-        return await serveFavicon();
-      } else {
-        return new Response("Invalid request", { status: 400 });
+        case "/.well-known/nostr.json":
+          return handleNIP05Request(url);
+        case "/favicon.ico":
+          return await serveFavicon();
+        default:
+          return new Response("Not found", { status: 404 });
       }
     } catch (error) {
       console.error("Error in fetch handler:", error);
       return new Response("Internal Server Error", { status: 500 });
     }
   },
-  // Scheduled handler for 24hr database maintenance (runs daily at 00:00 UTC)
   async scheduled(event, env, ctx) {
-    console.log("Running scheduled 24hr database maintenance...");
-    try {
-      const session = env.RELAY_DATABASE.withSession("first-primary");
-      if (DB_PRUNING_ENABLED2) {
-        const currentSizeBytes = await getDatabaseSizeBytes(session);
-        const currentSizeGB = currentSizeBytes / (1024 * 1024 * 1024);
-        console.log(`Current database size: ${currentSizeGB.toFixed(2)} GB (threshold: ${DB_SIZE_THRESHOLD_GB2} GB)`);
-        if (currentSizeGB >= DB_SIZE_THRESHOLD_GB2) {
-          console.log(`Database size (${currentSizeGB.toFixed(2)} GB) exceeds threshold (${DB_SIZE_THRESHOLD_GB2} GB). Starting pruning...`);
-          const targetSizeBytes = DB_PRUNE_TARGET_GB2 * 1024 * 1024 * 1024;
-          const pruneResult = await pruneOldEvents(session, targetSizeBytes);
-          console.log(`Pruning completed. Deleted ${pruneResult.eventsDeleted} events. Final size: ${(pruneResult.finalSizeBytes / (1024 * 1024 * 1024)).toFixed(2)} GB`);
-        } else {
-          console.log("Database size is within limits. No pruning needed.");
-        }
-      } else {
-        console.log("Database pruning is disabled.");
-      }
-      console.log("Running PRAGMA optimize...");
+    await ensureDatabase(env);
+    const session = env.RELAY_DATABASE.withSession("first-primary");
+    if ((DB_PRUNING_ENABLED2 || DB_ARCHIVE_ENABLED2) && await claimTask(session, "size_check_at", 840)) {
+      await reduceDatabase(session, env);
+    }
+    if (await claimTask(session, "maintenance_at", 82800)) {
+      await session.prepare(ADDRESS_INDEX).run().catch((error) => console.error("Address index creation failed:", error));
+      await removeExpiredEvents(session);
       await session.prepare("PRAGMA optimize").run();
-      console.log("PRAGMA optimize completed");
-      console.log("Running ANALYZE on all tables...");
-      await session.prepare("ANALYZE events").run();
-      await session.prepare("ANALYZE tags").run();
-      await session.prepare("ANALYZE event_tags_cache_multi").run();
-      await session.prepare("ANALYZE content_hashes").run();
-      console.log("ANALYZE completed - query planner statistics updated");
-      console.log("Scheduled 24hr database maintenance completed successfully");
-    } catch (error) {
-      console.error("Scheduled maintenance failed:", error);
     }
   }
 };
 
 // src/durable-object.ts
-var _RelayWebSocket = class _RelayWebSocket {
-  constructor(state, env) {
-    this.processedEvents = /* @__PURE__ */ new Map();
-    // eventId -> timestamp
-    // Query cache for REQ messages
-    this.queryCache = /* @__PURE__ */ new Map();
-    this.QUERY_CACHE_TTL = 6e4;
-    this.MAX_CACHE_SIZE = 100;
-    // Query cache index for efficient invalidation (kind:X, author:Y, etc.)
-    this.queryCacheIndex = /* @__PURE__ */ new Map();
-    // Active queries for deduplication (prevent duplicate work)
-    this.activeQueries = /* @__PURE__ */ new Map();
-    // Payment status cache
-    this.paymentCache = /* @__PURE__ */ new Map();
-    this.PAYMENT_CACHE_TTL = 6e4;
-    // Alarm and cleanup configuration
-    this.IDLE_TIMEOUT = 5 * 60 * 1e3;
-    // 5 minutes
-    this.lastActivityTime = Date.now();
-    this.state = state;
-    this.sessions = /* @__PURE__ */ new Map();
-    this.env = env;
-    this.doId = crypto.randomUUID();
-    this.region = "unknown";
-    this.doName = "unknown";
-    this.processedEvents = /* @__PURE__ */ new Map();
-    this.queryCache = /* @__PURE__ */ new Map();
-    this.queryCacheIndex = /* @__PURE__ */ new Map();
-    this.activeQueries = /* @__PURE__ */ new Map();
-    this.paymentCache = /* @__PURE__ */ new Map();
-    this.lastActivityTime = Date.now();
+var SNAPSHOT_TTL_MS = 6e4;
+var SNAPSHOT_CACHE_BYTES = 24 * 1024 * 1024;
+var RECENT_TTL_MS = 18e4;
+var RECENT_MAX_EVENTS = 1e4;
+var RECENT_MAX_BYTES = 16 * 1024 * 1024;
+var PEER_IDLE_MS = 12e4;
+var PEER_QUEUE_LIMIT = 5e3;
+var OUTBOX_GROUP_EVENTS = 250;
+var OUTBOX_GROUP_BYTES = 768 * 1024;
+var OUTBOX_MEMORY_BYTES = 16 * 1024 * 1024;
+var OUTBOX_LIMIT_BYTES = 1024 * 1024 * 1024;
+var OUTBOX_ALARM_MS = 6e4;
+var SAVE_DELAY_MS = 3e3;
+var STORAGE_BATCH = 128;
+var MAX_VIOLATIONS = 200;
+var encoder2 = new TextEncoder();
+var unixTime2 = /* @__PURE__ */ __name(() => Math.floor(Date.now() / 1e3), "unixTime");
+var delay2 = /* @__PURE__ */ __name((ms) => new Promise((resolve) => setTimeout(resolve, ms)), "delay");
+var _RelayBusyError = class _RelayBusyError extends Error {
+};
+__name(_RelayBusyError, "RelayBusyError");
+var RelayBusyError = _RelayBusyError;
+var _Batcher = class _Batcher {
+  constructor(maxRunning, maxItems, maxQueued, execute) {
+    this.maxRunning = maxRunning;
+    this.maxItems = maxItems;
+    this.maxQueued = maxQueued;
+    this.execute = execute;
+    this.queue = [];
+    this.running = 0;
   }
-  // Alarm handler - called when scheduled alarm fires
-  async alarm() {
-    console.log(`Alarm triggered for DO ${this.doName}`);
-    const now = Date.now();
-    const idleTime = now - this.lastActivityTime;
-    const activeWebSockets = this.state.getWebSockets();
-    const activeCount = activeWebSockets.length;
-    console.log(`DO ${this.doName} - Active WebSockets: ${activeCount}, Idle time: ${idleTime}ms`);
-    if (activeCount === 0) {
-      console.log(`Cleaning up DO ${this.doName} - no active connections`);
-      await this.cleanup();
-      return;
-    }
-    const nextAlarm = now + this.IDLE_TIMEOUT;
-    await this.state.storage.setAlarm(nextAlarm);
-    console.log(`Next alarm scheduled for DO ${this.doName} in ${this.IDLE_TIMEOUT}ms`);
-  }
-  // Cleanup method to clear caches and sessions
-  async cleanup() {
-    console.log(`Running cleanup for DO ${this.doName}`);
-    this.queryCache.clear();
-    this.queryCacheIndex.clear();
-    this.activeQueries.clear();
-    this.paymentCache.clear();
-    this.processedEvents.clear();
-    this.sessions.clear();
-    await this.cleanupOrphanedSubscriptions();
-    console.log(`Cleanup complete for DO ${this.doName}`);
-  }
-  // Remove orphaned subscription data from storage
-  async cleanupOrphanedSubscriptions() {
-    try {
-      const allKeys = await this.state.storage.list();
-      const activeWebSockets = this.state.getWebSockets();
-      const activeSessionIds = /* @__PURE__ */ new Set();
-      for (const ws of activeWebSockets) {
-        const attachment = ws.deserializeAttachment();
-        if (attachment) {
-          activeSessionIds.add(attachment.sessionId);
-        }
-      }
-      const keysToDelete = [];
-      for (const [key] of allKeys) {
-        if (key.startsWith("subs:")) {
-          const sessionId = key.substring(5);
-          if (!activeSessionIds.has(sessionId)) {
-            keysToDelete.push(key);
-          }
-        }
-      }
-      if (keysToDelete.length > 0) {
-        await this.state.storage.delete(keysToDelete);
-        console.log(`Cleaned up ${keysToDelete.length} orphaned subscription entries`);
-      }
-    } catch (error) {
-      console.error("Error cleaning up orphaned subscriptions:", error);
-    }
-  }
-  // Schedule alarm if one doesn't exist
-  async scheduleAlarmIfNeeded() {
-    const existingAlarm = await this.state.storage.getAlarm();
-    if (existingAlarm === null) {
-      const alarmTime = Date.now() + this.IDLE_TIMEOUT;
-      await this.state.storage.setAlarm(alarmTime);
-      console.log(`Scheduled first alarm for DO ${this.doName}`);
-    }
-  }
-  // Storage helper methods for subscriptions
-  async saveSubscriptions(sessionId, subscriptions) {
-    const key = `subs:${sessionId}`;
-    const data = Array.from(subscriptions.entries());
-    await this.state.storage.put(key, data);
-  }
-  async loadSubscriptions(sessionId) {
-    const key = `subs:${sessionId}`;
-    const data = await this.state.storage.get(key);
-    return new Map(data || []);
-  }
-  async deleteSubscriptions(sessionId) {
-    const key = `subs:${sessionId}`;
-    await this.state.storage.delete(key);
-  }
-  // Payment cache methods
-  async getCachedPaymentStatus(pubkey) {
-    const cached = this.paymentCache.get(pubkey);
-    if (cached && Date.now() - cached.timestamp < this.PAYMENT_CACHE_TTL) {
-      return cached.hasPaid;
-    }
-    if (cached) {
-      this.paymentCache.delete(pubkey);
-    }
-    return null;
-  }
-  setCachedPaymentStatus(pubkey, hasPaid) {
-    this.paymentCache.set(pubkey, {
-      hasPaid,
-      timestamp: Date.now()
-    });
-    if (this.paymentCache.size > 1e3) {
-      const sortedEntries = Array.from(this.paymentCache.entries()).sort((a, b) => a[1].timestamp - b[1].timestamp);
-      const toRemove = Math.floor(this.paymentCache.size * 0.2);
-      for (let i = 0; i < toRemove; i++) {
-        this.paymentCache.delete(sortedEntries[i][0]);
-      }
-    }
-  }
-  // Helper to generate global cache key
-  async generateGlobalCacheKey(filters, bookmark) {
-    const cacheData = JSON.stringify({ filters, bookmark });
-    const buffer = new TextEncoder().encode(cacheData);
-    const hashBuffer = await crypto.subtle.digest("SHA-256", buffer);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    const hashHex = hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
-    return `https://nosflare-query-cache/${hashHex}`;
-  }
-  // Query cache methods with deduplication and global caching
-  async getCachedOrQuery(filters, bookmark) {
-    const cacheKey = JSON.stringify({ filters, bookmark });
-    if (this.activeQueries.has(cacheKey)) {
-      console.log("Returning in-flight query result (deduplication)");
-      return await this.activeQueries.get(cacheKey);
-    }
-    try {
-      const globalCache = caches.default;
-      const globalCacheKey = await this.generateGlobalCacheKey(filters, bookmark);
-      const globalCached = await globalCache.match(globalCacheKey);
-      if (globalCached) {
-        const cachedDate = globalCached.headers.get("X-Cache-Time");
-        if (cachedDate && Date.now() - parseInt(cachedDate) > 3e5) {
-          console.log("Global cache entry expired, deleting");
-          await globalCache.delete(globalCacheKey);
-        } else {
-          console.log("Returning globally cached query result");
-          const result = await globalCached.json();
-          this.queryCache.set(cacheKey, {
-            result,
-            timestamp: Date.now(),
-            accessCount: 1,
-            lastAccessed: Date.now()
-          });
-          this.addToCacheIndex(cacheKey, filters);
-          return result;
-        }
-      }
-    } catch (error) {
-      console.error("Error checking global cache:", error);
-    }
-    const cached = this.queryCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < this.QUERY_CACHE_TTL) {
-      console.log("Returning locally cached query result");
-      cached.accessCount++;
-      cached.lastAccessed = Date.now();
-      return cached.result;
-    }
-    const queryPromise = queryEvents(filters, bookmark, this.env);
-    this.activeQueries.set(cacheKey, queryPromise);
-    try {
-      const result = await queryPromise;
-      this.queryCache.set(cacheKey, {
-        result,
-        timestamp: Date.now(),
-        accessCount: 1,
-        lastAccessed: Date.now()
-      });
-      this.addToCacheIndex(cacheKey, filters);
-      if (this.queryCache.size > this.MAX_CACHE_SIZE) {
-        this.cleanupQueryCache();
-      }
-      try {
-        const globalCache = caches.default;
-        const globalCacheKey = await this.generateGlobalCacheKey(filters, bookmark);
-        const response = new Response(JSON.stringify(result), {
-          headers: {
-            "Content-Type": "application/json",
-            "Cache-Control": "public, max-age=300",
-            "X-Cache-Time": Date.now().toString()
-          }
-        });
-        await globalCache.put(globalCacheKey, response);
-        console.log("Stored query result in global cache");
-      } catch (error) {
-        console.error("Error storing in global cache:", error);
-      }
-      return result;
-    } finally {
-      this.activeQueries.delete(cacheKey);
-    }
-  }
-  cleanupQueryCache() {
-    const now = Date.now();
-    for (const [key, entry] of this.queryCache.entries()) {
-      if (now - entry.timestamp > this.QUERY_CACHE_TTL) {
-        this.queryCache.delete(key);
-        this.removeFromCacheIndex(key);
-      }
-    }
-    if (this.queryCache.size > this.MAX_CACHE_SIZE) {
-      const entries = Array.from(this.queryCache.entries());
-      const scoredEntries = entries.map(([key, entry]) => {
-        const recencyScore = (now - entry.lastAccessed) / 1e3;
-        const frequencyScore = entry.accessCount * 10;
-        const evictionScore = frequencyScore - recencyScore / 60;
-        return { key, score: evictionScore };
-      });
-      scoredEntries.sort((a, b) => a.score - b.score);
-      const toRemove = Math.floor(this.MAX_CACHE_SIZE * 0.2);
-      for (let i = 0; i < toRemove; i++) {
-        const key = scoredEntries[i].key;
-        this.queryCache.delete(key);
-        this.removeFromCacheIndex(key);
-      }
-      console.log(`Evicted ${toRemove} low-scoring cache entries (LFU)`);
-    }
-  }
-  // Add cache entry to index for efficient invalidation
-  addToCacheIndex(cacheKey, filters) {
-    for (const filter of filters) {
-      if (filter.kinds) {
-        for (const kind of filter.kinds) {
-          const indexKey = `kind:${kind}`;
-          if (!this.queryCacheIndex.has(indexKey)) {
-            this.queryCacheIndex.set(indexKey, /* @__PURE__ */ new Set());
-          }
-          this.queryCacheIndex.get(indexKey).add(cacheKey);
-        }
-      }
-      if (filter.authors) {
-        for (const author of filter.authors) {
-          const indexKey = `author:${author}`;
-          if (!this.queryCacheIndex.has(indexKey)) {
-            this.queryCacheIndex.set(indexKey, /* @__PURE__ */ new Set());
-          }
-          this.queryCacheIndex.get(indexKey).add(cacheKey);
-        }
-      }
-      for (const [key, values] of Object.entries(filter)) {
-        if (key.startsWith("#") && Array.isArray(values)) {
-          const tagName = key.substring(1);
-          for (const value of values) {
-            const indexKey = `tag:${tagName}:${value}`;
-            if (!this.queryCacheIndex.has(indexKey)) {
-              this.queryCacheIndex.set(indexKey, /* @__PURE__ */ new Set());
-            }
-            this.queryCacheIndex.get(indexKey).add(cacheKey);
-          }
-        }
-      }
-    }
-  }
-  // Remove cache entry from index
-  removeFromCacheIndex(cacheKey) {
-    for (const [indexKey, cacheKeys] of this.queryCacheIndex.entries()) {
-      cacheKeys.delete(cacheKey);
-      if (cacheKeys.size === 0) {
-        this.queryCacheIndex.delete(indexKey);
-      }
-    }
-  }
-  invalidateRelevantCaches(event) {
-    const keysToInvalidate = /* @__PURE__ */ new Set();
-    const kindKey = `kind:${event.kind}`;
-    if (this.queryCacheIndex.has(kindKey)) {
-      for (const cacheKey of this.queryCacheIndex.get(kindKey)) {
-        keysToInvalidate.add(cacheKey);
-      }
-    }
-    const authorKey = `author:${event.pubkey}`;
-    if (this.queryCacheIndex.has(authorKey)) {
-      for (const cacheKey of this.queryCacheIndex.get(authorKey)) {
-        keysToInvalidate.add(cacheKey);
-      }
-    }
-    for (const tag of event.tags) {
-      if (tag.length >= 2) {
-        const tagKey = `tag:${tag[0]}:${tag[1]}`;
-        if (this.queryCacheIndex.has(tagKey)) {
-          for (const cacheKey of this.queryCacheIndex.get(tagKey)) {
-            keysToInvalidate.add(cacheKey);
-          }
-        }
-      }
-    }
-    for (const key of keysToInvalidate) {
-      this.queryCache.delete(key);
-      this.removeFromCacheIndex(key);
-    }
-    if (keysToInvalidate.size > 0) {
-      console.log(`Invalidated ${keysToInvalidate.size} local cache entries for event ${event.id} (kind:${event.kind}, author:${event.pubkey.substring(0, 8)}...)`);
-    }
-  }
-  async fetch(request) {
-    const url = new URL(request.url);
-    const urlDoName = url.searchParams.get("doName");
-    if (urlDoName && urlDoName !== "unknown" && _RelayWebSocket.ALLOWED_ENDPOINTS.includes(urlDoName)) {
-      this.doName = urlDoName;
-    }
-    if (url.pathname === "/do-broadcast") {
-      return await this.handleDOBroadcast(request);
-    }
-    const upgradeHeader = request.headers.get("Upgrade");
-    if (!upgradeHeader || upgradeHeader !== "websocket") {
-      return new Response("Expected Upgrade: websocket", { status: 426 });
-    }
-    this.region = url.searchParams.get("region") || this.region || "unknown";
-    const colo = url.searchParams.get("colo") || "default";
-    console.log(`WebSocket connection to DO: ${this.doName} (region: ${this.region}, colo: ${colo})`);
-    const webSocketPair = new WebSocketPair();
-    const [client, server] = Object.values(webSocketPair);
-    const sessionId = crypto.randomUUID();
-    const host = request.headers.get("host") || url.host;
-    const session = {
-      id: sessionId,
-      webSocket: server,
-      subscriptions: /* @__PURE__ */ new Map(),
-      pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity),
-      reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
-      bookmark: "first-unconstrained",
-      host,
-      challenge: AUTH_REQUIRED ? this.generateAuthChallenge() : void 0,
-      authenticatedPubkeys: /* @__PURE__ */ new Set()
-    };
-    this.sessions.set(sessionId, session);
-    const attachment = {
-      sessionId,
-      bookmark: session.bookmark,
-      host,
-      doName: this.doName,
-      // NIP-42: Persist auth state for hibernation survival
-      authenticatedPubkeys: [],
-      challenge: session.challenge
-    };
-    server.serializeAttachment(attachment);
-    this.state.acceptWebSocket(server);
-    if (AUTH_REQUIRED && session.challenge) {
-      this.sendAuth(server, session.challenge);
-    }
-    this.lastActivityTime = Date.now();
-    await this.scheduleAlarmIfNeeded();
-    console.log(`New WebSocket session: ${sessionId} on DO ${this.doName}`);
-    return new Response(null, {
-      status: 101,
-      webSocket: client
+  run(item) {
+    if (this.queue.length >= this.maxQueued)
+      return Promise.reject(new RelayBusyError());
+    return new Promise((resolve, reject) => {
+      this.queue.push({ item, resolve, reject });
+      this.drain();
     });
   }
-  // WebSocket Hibernation API handler methods
-  async webSocketMessage(ws, message) {
-    this.lastActivityTime = Date.now();
-    const attachment = ws.deserializeAttachment();
-    if (!attachment) {
-      console.error("No session attachment found");
-      ws.close(1011, "Session not found");
-      return;
-    }
-    let session = this.sessions.get(attachment.sessionId);
-    if (!session) {
-      if (attachment.doName && this.doName === "unknown") {
-        this.doName = attachment.doName;
-      }
-      const subscriptions = await this.loadSubscriptions(attachment.sessionId);
-      const restoredPubkeys = new Set(attachment.authenticatedPubkeys || []);
-      const isAuthenticated = restoredPubkeys.size > 0;
-      session = {
-        id: attachment.sessionId,
-        webSocket: ws,
-        subscriptions,
-        pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity),
-        reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
-        bookmark: attachment.bookmark,
-        host: attachment.host,
-        // NIP-42: Restore challenge from attachment, or generate new one if not present
-        challenge: attachment.challenge || (AUTH_REQUIRED ? this.generateAuthChallenge() : void 0),
-        authenticatedPubkeys: restoredPubkeys,
-        // Restore payment status from attachment (survives hibernation)
-        hasPaid: attachment.hasPaid
-      };
-      this.sessions.set(attachment.sessionId, session);
-      if (AUTH_REQUIRED && !isAuthenticated && session.challenge) {
-        this.sendAuth(ws, session.challenge);
-      }
-    }
-    try {
-      let parsedMessage;
-      if (typeof message === "string") {
-        parsedMessage = JSON.parse(message);
-      } else {
-        const decoder = new TextDecoder();
-        const text = decoder.decode(message);
-        parsedMessage = JSON.parse(text);
-      }
-      await this.handleMessage(session, parsedMessage);
-      const updatedAttachment = {
-        sessionId: session.id,
-        bookmark: session.bookmark,
-        host: session.host,
-        doName: this.doName,
-        hasPaid: session.hasPaid,
-        authenticatedPubkeys: Array.from(session.authenticatedPubkeys),
-        challenge: session.challenge
-      };
-      ws.serializeAttachment(updatedAttachment);
-    } catch (error) {
-      console.error("Error handling message:", error);
-      if (error instanceof SyntaxError) {
-        this.sendError(ws, "Invalid JSON format");
-      } else {
-        this.sendError(ws, "Failed to process message");
-      }
-    }
-  }
-  async webSocketClose(ws, code, reason, wasClean) {
-    const attachment = ws.deserializeAttachment();
-    if (attachment) {
-      console.log(`WebSocket closed: ${attachment.sessionId} on DO ${this.doName}`);
-      this.sessions.delete(attachment.sessionId);
-      await this.deleteSubscriptions(attachment.sessionId);
-      const activeWebSockets = this.state.getWebSockets();
-      if (activeWebSockets.length === 0) {
-        await this.state.storage.deleteAlarm();
-        console.log(`Deleted alarm for DO ${this.doName} - no active connections remaining`);
-      }
-    }
-  }
-  async webSocketError(ws, error) {
-    const attachment = ws.deserializeAttachment();
-    if (attachment) {
-      console.error(`WebSocket error for session ${attachment.sessionId}:`, error);
-      this.sessions.delete(attachment.sessionId);
-    }
-  }
-  async handleDOBroadcast(request) {
-    try {
-      const data = await request.json();
-      const { event, sourceDoId } = data;
-      if (this.processedEvents.has(event.id)) {
-        return new Response(JSON.stringify({ success: true, duplicate: true }));
-      }
-      this.processedEvents.set(event.id, Date.now());
-      console.log(`DO ${this.doName} received event ${event.id} from ${sourceDoId}`);
-      this.invalidateRelevantCaches(event);
-      await this.broadcastToLocalSessions(event);
-      const fiveMinutesAgo = Date.now() - 3e5;
-      let cleaned = 0;
-      for (const [eventId, timestamp] of this.processedEvents) {
-        if (timestamp < fiveMinutesAgo) {
-          this.processedEvents.delete(eventId);
-          cleaned++;
-        }
-      }
-      return new Response(JSON.stringify({ success: true }));
-    } catch (error) {
-      console.error("Error handling DO broadcast:", error);
-      return new Response(JSON.stringify({ success: false, error: error.message }), {
-        status: 500,
-        headers: { "Content-Type": "application/json" }
+  drain() {
+    while (this.running < this.maxRunning && this.queue.length > 0) {
+      const size = Math.min(this.maxItems, Math.ceil(this.queue.length / (this.maxRunning - this.running)));
+      const group = this.queue.splice(0, size);
+      this.running++;
+      this.process(group).finally(() => {
+        this.running--;
+        this.drain();
       });
     }
   }
-  async handleMessage(session, message) {
-    if (!Array.isArray(message)) {
-      this.sendError(session.webSocket, "Invalid message format: expected JSON array");
-      return;
-    }
-    const [type, ...args] = message;
+  async process(group) {
     try {
-      switch (type) {
-        case "EVENT":
-          await this.handleEvent(session, args[0]);
-          break;
-        case "REQ":
-          await this.handleReq(session, message);
-          break;
-        case "CLOSE":
-          await this.handleCloseSubscription(session, args[0]);
-          break;
-        case "AUTH":
-          await this.handleAuth(session, args[0]);
-          break;
-        default:
-          this.sendError(session.webSocket, `Unknown message type: ${type}`);
-      }
+      const results = await this.execute(group.map((entry) => entry.item));
+      group.forEach((entry, i) => entry.resolve(results[i]));
     } catch (error) {
-      console.error(`Error handling ${type} message:`, error);
-      this.sendError(session.webSocket, `Failed to process ${type} message`);
+      if (group.length === 1)
+        return group[0].reject(error);
+      for (const entry of group)
+        await this.process([entry]);
     }
   }
-  async handleEvent(session, event) {
-    try {
-      if (!event || typeof event !== "object") {
-        this.sendOK(session.webSocket, "", false, "invalid: event object required");
-        return;
-      }
-      if (!event.id || !event.pubkey || !event.sig || !event.created_at || event.kind === void 0 || !Array.isArray(event.tags) || event.content === void 0 || event.content === null) {
-        this.sendOK(session.webSocket, event.id || "", false, "invalid: missing required fields");
-        return;
-      }
-      if (event.kind === 22242) {
-        this.sendOK(session.webSocket, event.id, false, "invalid: kind 22242 events are for authentication only");
-        return;
-      }
-      if (AUTH_REQUIRED) {
-        if (session.authenticatedPubkeys.size === 0) {
-          this.sendOK(session.webSocket, event.id, false, "auth-required: authenticate to publish events");
-          return;
-        }
-        if (event.kind !== 1059 && !session.authenticatedPubkeys.has(event.pubkey)) {
-          this.sendOK(session.webSocket, event.id, false, "restricted: event pubkey does not match authenticated pubkey");
-          return;
-        }
-      }
-      if (!excludedRateLimitKinds.has(event.kind)) {
-        if (!session.pubkeyRateLimiter.removeToken()) {
-          console.log(`Rate limit exceeded for pubkey ${event.pubkey}`);
-          this.sendOK(session.webSocket, event.id, false, "rate-limited: slow down there chief");
-          return;
-        }
-      }
-      const isValidSignature = await verifyEventSignature(event);
-      if (!isValidSignature) {
-        console.error(`Signature verification failed for event ${event.id}`);
-        this.sendOK(session.webSocket, event.id, false, "invalid: signature verification failed");
-        return;
-      }
-      if (PAY_TO_RELAY_ENABLED && event.kind !== 1059) {
-        let hasPaid = await this.getCachedPaymentStatus(event.pubkey);
-        if (hasPaid === null) {
-          hasPaid = await hasPaidForRelay(event.pubkey, this.env);
-          if (hasPaid !== null) {
-            this.setCachedPaymentStatus(event.pubkey, hasPaid);
-          }
-        }
-        if (hasPaid !== true) {
-          const protocol = "https:";
-          const relayUrl = `${protocol}//${session.host}`;
-          console.error(`Event denied. Pubkey ${event.pubkey} has not paid for relay access.`);
-          this.sendOK(session.webSocket, event.id, false, `blocked: payment required. Visit ${relayUrl} to pay for relay access.`);
-          return;
-        }
-      }
-      if (event.kind !== 1059 && !isPubkeyAllowed(event.pubkey)) {
-        console.error(`Event denied. Pubkey ${event.pubkey} is not allowed.`);
-        this.sendOK(session.webSocket, event.id, false, "blocked: pubkey not allowed");
-        return;
-      }
-      if (!isEventKindAllowed(event.kind)) {
-        console.error(`Event denied. Event kind ${event.kind} is not allowed.`);
-        this.sendOK(session.webSocket, event.id, false, `blocked: event kind ${event.kind} not allowed`);
-        return;
-      }
-      if (containsBlockedContent(event)) {
-        console.error("Event denied. Content contains blocked phrases.");
-        this.sendOK(session.webSocket, event.id, false, "blocked: content contains blocked phrases");
-        return;
-      }
-      for (const tag of event.tags) {
-        if (!isTagAllowed(tag[0])) {
-          console.error(`Event denied. Tag '${tag[0]}' is not allowed.`);
-          this.sendOK(session.webSocket, event.id, false, `blocked: tag '${tag[0]}' not allowed`);
-          return;
-        }
-      }
-      const result = await processEvent(event, session.id, this.env);
-      if (result.bookmark) {
-        session.bookmark = result.bookmark;
-      }
-      if (result.success) {
-        this.sendOK(session.webSocket, event.id, true, result.message);
-        this.processedEvents.set(event.id, Date.now());
-        this.invalidateRelevantCaches(event);
-        console.log(`DO ${this.doName} broadcasting event ${event.id}`);
-        await this.broadcastEvent(event);
-      } else {
-        this.sendOK(session.webSocket, event.id, false, result.message);
-      }
-    } catch (error) {
-      console.error("Error handling event:", error);
-      this.sendOK(session.webSocket, event?.id || "", false, `error: ${error.message}`);
-    }
+};
+__name(_Batcher, "Batcher");
+var Batcher = _Batcher;
+function createMatcher(filter) {
+  return {
+    ids: filter.ids && new Set(filter.ids),
+    authors: filter.authors && new Set(filter.authors),
+    kinds: filter.kinds && new Set(filter.kinds),
+    tags: filter.tags.map(([name, values]) => [name, new Set(values)]),
+    since: filter.since,
+    until: filter.cursor ? Math.min(filter.until ?? Infinity, filter.cursor[0]) : filter.until
+  };
+}
+__name(createMatcher, "createMatcher");
+function matchesEvent(matcher, event) {
+  if (matcher.kinds && !matcher.kinds.has(event.kind))
+    return false;
+  if (matcher.since !== void 0 && event.created_at < matcher.since)
+    return false;
+  if (matcher.until !== void 0 && event.created_at > matcher.until)
+    return false;
+  if (matcher.authors && !matcher.authors.has(event.pubkey))
+    return false;
+  if (matcher.ids && !matcher.ids.has(event.id))
+    return false;
+  return matcher.tags.every(([name, values]) => event.tags.some((tag) => tag[0] === name && values.has(tag[1])));
+}
+__name(matchesEvent, "matchesEvent");
+var _LiveIndex = class _LiveIndex {
+  constructor() {
+    this.ids = /* @__PURE__ */ new Map();
+    this.authors = /* @__PURE__ */ new Map();
+    this.kinds = /* @__PURE__ */ new Map();
+    this.unfiltered = /* @__PURE__ */ new Map();
+    this.tags = /* @__PURE__ */ new Map();
+    this.round = 0;
   }
-  async handleReq(session, message) {
-    const [_, subscriptionId, ...filters] = message;
-    if (!subscriptionId || typeof subscriptionId !== "string" || subscriptionId === "" || subscriptionId.length > 64) {
-      this.sendError(session.webSocket, "Invalid subscription ID: must be non-empty string of max 64 chars");
-      return;
-    }
-    if (AUTH_REQUIRED && session.authenticatedPubkeys.size === 0) {
-      this.sendClosed(session.webSocket, subscriptionId, "auth-required: authentication required to subscribe");
-      return;
-    }
-    if (!session.reqRateLimiter.removeToken()) {
-      console.error(`REQ rate limit exceeded for subscription: ${subscriptionId}`);
-      this.sendClosed(session.webSocket, subscriptionId, "rate-limited: slow down there chief");
-      return;
-    }
-    if (filters.length === 0) {
-      this.sendClosed(session.webSocket, subscriptionId, "error: at least one filter required");
-      return;
-    }
+  add(subscription, filters) {
     for (const filter of filters) {
-      if (typeof filter !== "object" || filter === null) {
-        this.sendClosed(session.webSocket, subscriptionId, "invalid: filter must be an object");
-        return;
-      }
+      const entry = { ...createMatcher(filter), until: filter.until, subscription, buckets: [] };
+      const tag = filter.tags.reduce((best, item) => !best || item[1].length < best[1].length ? item : best, void 0);
       if (filter.ids) {
-        for (const id of filter.ids) {
-          if (!/^[a-f0-9]{64}$/.test(id)) {
-            this.sendClosed(session.webSocket, subscriptionId, `invalid: Invalid event ID format: ${id}`);
-            return;
-          }
-        }
+        entry.ids = void 0;
+        this.index(entry, this.ids, filter.ids);
+      } else if (tag && (!filter.authors || tag[1].length <= filter.authors.length)) {
+        entry.tags = entry.tags.filter(([name]) => name !== tag[0]);
+        let values = this.tags.get(tag[0]);
+        if (!values)
+          this.tags.set(tag[0], values = /* @__PURE__ */ new Map());
+        this.index(entry, values, tag[1]);
+      } else if (filter.authors) {
+        entry.authors = void 0;
+        this.index(entry, this.authors, filter.authors);
+      } else if (filter.kinds) {
+        entry.kinds = void 0;
+        this.index(entry, this.kinds, filter.kinds);
+      } else {
+        this.index(entry, this.unfiltered, [0]);
       }
-      if (filter.authors) {
-        for (const author of filter.authors) {
-          if (!/^[a-f0-9]{64}$/.test(author)) {
-            this.sendClosed(session.webSocket, subscriptionId, `invalid: Invalid author pubkey format: ${author}`);
-            return;
-          }
-        }
-      }
-      if (filter.kinds) {
-        const blockedKinds = filter.kinds.filter((kind) => !isEventKindAllowed(kind));
-        if (blockedKinds.length > 0) {
-          console.error(`Blocked kinds in subscription: ${blockedKinds.join(", ")}`);
-          this.sendClosed(session.webSocket, subscriptionId, `blocked: kinds ${blockedKinds.join(", ")} not allowed`);
-          return;
-        }
-      }
-      if (filter.ids && filter.ids.length > 5e3) {
-        this.sendClosed(session.webSocket, subscriptionId, "invalid: too many event IDs (max 5000)");
-        return;
-      }
-      if (filter.limit && filter.limit > 500) {
-        filter.limit = 500;
-      } else if (!filter.limit) {
-        filter.limit = 500;
-      }
-    }
-    session.subscriptions.set(subscriptionId, filters);
-    await this.saveSubscriptions(session.id, session.subscriptions);
-    console.log(`New subscription ${subscriptionId} for session ${session.id} on DO ${this.doName}`);
-    try {
-      const result = await this.getCachedOrQuery(filters, session.bookmark);
-      if (result.bookmark) {
-        session.bookmark = result.bookmark;
-      }
-      for (const event of result.events) {
-        this.sendEvent(session.webSocket, subscriptionId, event);
-      }
-      this.sendEOSE(session.webSocket, subscriptionId);
-    } catch (error) {
-      console.error(`Error processing REQ for subscription ${subscriptionId}:`, error);
-      this.sendClosed(session.webSocket, subscriptionId, "error: could not connect to the database");
+      subscription.filters.push(entry);
     }
   }
-  async handleCloseSubscription(session, subscriptionId) {
-    if (!subscriptionId) {
-      this.sendError(session.webSocket, "Invalid subscription ID for CLOSE");
-      return;
-    }
-    const deleted = session.subscriptions.delete(subscriptionId);
-    if (deleted) {
-      await this.saveSubscriptions(session.id, session.subscriptions);
-      console.log(`Closed subscription ${subscriptionId} for session ${session.id} on DO ${this.doName}`);
-      this.sendClosed(session.webSocket, subscriptionId, "Subscription closed");
-    } else {
-      this.sendClosed(session.webSocket, subscriptionId, "Subscription not found");
-    }
-  }
-  // NIP-42: Handle AUTH message from client
-  async handleAuth(session, authEvent) {
-    try {
-      if (!authEvent || typeof authEvent !== "object") {
-        this.sendOK(session.webSocket, "", false, "invalid: auth event object required");
-        return;
-      }
-      if (!authEvent.id || !authEvent.pubkey || !authEvent.sig || !authEvent.created_at || authEvent.kind === void 0 || !Array.isArray(authEvent.tags) || authEvent.content === void 0) {
-        this.sendOK(session.webSocket, authEvent.id || "", false, "invalid: missing required fields");
-        return;
-      }
-      if (authEvent.kind !== 22242) {
-        this.sendOK(session.webSocket, authEvent.id, false, "invalid: auth event must be kind 22242");
-        return;
-      }
-      const isValidSignature = await verifyEventSignature(authEvent);
-      if (!isValidSignature) {
-        this.sendOK(session.webSocket, authEvent.id, false, "invalid: signature verification failed");
-        return;
-      }
-      const now = Math.floor(Date.now() / 1e3);
-      const timeDiff = Math.abs(now - authEvent.created_at);
-      const timeoutSeconds = AUTH_TIMEOUT_MS / 1e3;
-      if (timeDiff > timeoutSeconds) {
-        this.sendOK(session.webSocket, authEvent.id, false, "invalid: auth event created_at is too far from current time");
-        return;
-      }
-      const challengeTag = authEvent.tags.find((tag) => tag[0] === "challenge");
-      if (!challengeTag || !challengeTag[1]) {
-        this.sendOK(session.webSocket, authEvent.id, false, "invalid: missing challenge tag");
-        return;
-      }
-      if (!session.challenge) {
-        this.sendOK(session.webSocket, authEvent.id, false, "invalid: no challenge was issued");
-        return;
-      }
-      if (challengeTag[1] !== session.challenge) {
-        this.sendOK(session.webSocket, authEvent.id, false, "invalid: challenge mismatch");
-        return;
-      }
-      const relayTag = authEvent.tags.find((tag) => tag[0] === "relay");
-      if (!relayTag || !relayTag[1]) {
-        this.sendOK(session.webSocket, authEvent.id, false, "invalid: missing relay tag");
-        return;
-      }
-      try {
-        const authRelayUrl = new URL(relayTag[1]);
-        const sessionHost = session.host.toLowerCase().replace(/:\d+$/, "");
-        const authHost = authRelayUrl.host.toLowerCase().replace(/:\d+$/, "");
-        if (authHost !== sessionHost) {
-          this.sendOK(session.webSocket, authEvent.id, false, `invalid: relay URL mismatch (expected ${sessionHost})`);
-          return;
-        }
-      } catch {
-        this.sendOK(session.webSocket, authEvent.id, false, "invalid: malformed relay URL");
-        return;
-      }
-      session.authenticatedPubkeys.add(authEvent.pubkey);
-      if (PAY_TO_RELAY_ENABLED) {
-        const paid = await hasPaidForRelay(authEvent.pubkey, this.env);
-        if (paid !== null) {
-          session.hasPaid = paid;
-          this.setCachedPaymentStatus(authEvent.pubkey, paid);
-        }
-      }
-      this.sendOK(session.webSocket, authEvent.id, true, "");
-    } catch (error) {
-      console.error("Error handling AUTH:", error);
-      this.sendOK(session.webSocket, authEvent?.id || "", false, `error: ${error.message}`);
-    }
-  }
-  async broadcastEvent(event) {
-    await this.broadcastToLocalSessions(event);
-    await this.broadcastToOtherDOs(event);
-  }
-  async broadcastToLocalSessions(event) {
-    let broadcastCount = 0;
-    const activeWebSockets = this.state.getWebSockets();
-    for (const ws of activeWebSockets) {
-      const attachment = ws.deserializeAttachment();
-      if (!attachment)
-        continue;
-      let session = this.sessions.get(attachment.sessionId);
-      if (!session) {
-        const subscriptions = await this.loadSubscriptions(attachment.sessionId);
-        session = {
-          id: attachment.sessionId,
-          webSocket: ws,
-          subscriptions,
-          pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity),
-          reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
-          bookmark: attachment.bookmark,
-          host: attachment.host,
-          challenge: attachment.challenge || (AUTH_REQUIRED ? this.generateAuthChallenge() : void 0),
-          authenticatedPubkeys: new Set(attachment.authenticatedPubkeys || []),
-          hasPaid: attachment.hasPaid
-        };
-        this.sessions.set(attachment.sessionId, session);
-      }
-      for (const [subscriptionId, filters] of session.subscriptions) {
-        if (this.matchesFilters(event, filters)) {
-          try {
-            this.sendEvent(ws, subscriptionId, event);
-            broadcastCount++;
-          } catch (error) {
-            console.error(`Error broadcasting to subscription ${subscriptionId}:`, error);
-          }
-        }
+  remove(subscription) {
+    for (const filter of subscription.filters) {
+      for (const bucket of filter.buckets) {
+        const position = bucket.filters.indexOf(filter);
+        const last = bucket.filters.pop();
+        if (last !== filter)
+          bucket.filters[position] = last;
+        if (bucket.filters.length === 0)
+          bucket.owner.delete(bucket.key);
       }
     }
-    if (broadcastCount > 0) {
-      console.log(`Event ${event.id} broadcast to ${broadcastCount} local subscriptions on DO ${this.doName}`);
-    }
+    subscription.filters = [];
   }
-  async broadcastToOtherDOs(event) {
-    const broadcasts = [];
-    for (const endpoint of _RelayWebSocket.ALLOWED_ENDPOINTS) {
-      if (endpoint === this.doName)
-        continue;
-      broadcasts.push(this.sendToSpecificDO(endpoint, event));
-    }
-    const results = await Promise.allSettled(
-      broadcasts.map((p) => Promise.race([
-        p,
-        new Promise(
-          (_, reject) => setTimeout(() => reject(new Error("Broadcast timeout")), 3e3)
-        )
-      ]))
-    );
-    const successful = results.filter((r) => r.status === "fulfilled").length;
-    console.log(`Event ${event.id} broadcast from DO ${this.doName} to ${successful}/${broadcasts.length} remote DOs`);
-  }
-  async sendToSpecificDO(doName, event) {
-    try {
-      if (!_RelayWebSocket.ALLOWED_ENDPOINTS.includes(doName)) {
-        throw new Error(`Invalid DO name: ${doName}`);
+  match(event) {
+    const matched = [];
+    const round = ++this.round;
+    const visit = /* @__PURE__ */ __name((bucket) => {
+      if (!bucket)
+        return;
+      for (const filter of bucket.filters) {
+        if (filter.subscription.matchedAt === round || !matchesEvent(filter, event))
+          continue;
+        filter.subscription.matchedAt = round;
+        matched.push(filter.subscription);
       }
-      const id = this.env.RELAY_WEBSOCKET.idFromName(doName);
-      const locationHint = _RelayWebSocket.ENDPOINT_HINTS[doName] || "auto";
-      const stub = this.env.RELAY_WEBSOCKET.get(id, { locationHint });
-      const url = new URL("https://internal/do-broadcast");
-      url.searchParams.set("doName", doName);
-      return await stub.fetch(new Request(url.toString(), {
-        method: "POST",
-        body: JSON.stringify({
-          event,
-          sourceDoId: this.doId
-        })
-      }));
-    } catch (error) {
-      console.error(`Failed to broadcast to ${doName}:`, error);
-      throw error;
+    }, "visit");
+    visit(this.ids.get(event.id));
+    visit(this.authors.get(event.pubkey));
+    visit(this.kinds.get(event.kind));
+    visit(this.unfiltered.get(0));
+    if (this.tags.size > 0) {
+      for (const tag of event.tags)
+        visit(this.tags.get(tag[0])?.get(tag[1]));
+    }
+    return matched;
+  }
+  index(filter, owner, keys) {
+    for (const key of keys) {
+      let bucket = owner.get(key);
+      if (!bucket)
+        owner.set(key, bucket = { owner, key, filters: [] });
+      bucket.filters.push(filter);
+      filter.buckets.push(bucket);
     }
   }
-  matchesFilters(event, filters) {
-    return filters.some((filter) => this.matchesFilter(event, filter));
+};
+__name(_LiveIndex, "LiveIndex");
+var LiveIndex = _LiveIndex;
+var _RecentEvents = class _RecentEvents {
+  constructor() {
+    this.entries = /* @__PURE__ */ new Map();
+    this.latest = /* @__PURE__ */ new Map();
+    this.deletions = /* @__PURE__ */ new Map();
+    this.hashes = /* @__PURE__ */ new Map();
+    this.bytes = 0;
+    this.completeSince = Date.now();
   }
-  matchesFilter(event, filter) {
-    if (filter.ids && filter.ids.length > 0 && !filter.ids.includes(event.id)) {
+  add(event, own, hash, retainSince = Infinity) {
+    if (this.entries.has(event.id))
       return false;
+    const now = Date.now();
+    this.evict(now, retainSince);
+    this.entries.set(event.id, { event, addedAt: now, own, hash });
+    this.bytes += event.json.length;
+    if (hash)
+      this.hashes.set(hash, event.id);
+    const address = eventAddress(event);
+    if (address) {
+      const current = this.latest.get(address);
+      if (!current || compareEvents(event, current) < 0)
+        this.latest.set(address, event);
     }
-    if (filter.authors && filter.authors.length > 0 && !filter.authors.includes(event.pubkey)) {
-      return false;
-    }
-    if (filter.kinds && filter.kinds.length > 0 && !filter.kinds.includes(event.kind)) {
-      return false;
-    }
-    if (filter.since && event.created_at < filter.since) {
-      return false;
-    }
-    if (filter.until && event.created_at > filter.until) {
-      return false;
-    }
-    for (const [key, values] of Object.entries(filter)) {
-      if (key.startsWith("#") && Array.isArray(values) && values.length > 0) {
-        const tagName = key.substring(1);
-        const eventTagValues = event.tags.filter((tag) => tag[0] === tagName).map((tag) => tag[1]);
-        const hasMatch = values.some((v) => eventTagValues.includes(v));
-        if (!hasMatch) {
-          return false;
-        }
+    if (event.kind === 5) {
+      for (const [key, until] of this.deletionKeys(event)) {
+        this.deletions.set(key, Math.max(until, this.deletions.get(key) ?? 0));
       }
     }
     return true;
   }
-  // NIP-42: Send AUTH challenge to client
-  sendAuth(ws, challenge2) {
-    try {
-      const authMessage = ["AUTH", challenge2];
-      ws.send(JSON.stringify(authMessage));
-    } catch (error) {
-      console.error("Error sending AUTH:", error);
+  status(event, hash) {
+    const address = eventAddress(event);
+    if (this.isDeleted(event, address))
+      return "deleted";
+    if (this.entries.has(event.id))
+      return "duplicate";
+    if (this.isSuperseded(event, address))
+      return "superseded";
+    if (hash && this.hashes.has(hash))
+      return "repeated";
+    return "new";
+  }
+  merge(filter, stored) {
+    const now = unixTime2();
+    const visible = /* @__PURE__ */ __name((event) => {
+      if (event.isExpired(now))
+        return false;
+      if (this.entries.size === 0)
+        return true;
+      const address = eventAddress(event);
+      return !this.isDeleted(event, address) && !this.isSuperseded(event, address);
+    }, "visible");
+    const results = stored.filter(visible);
+    if (this.entries.size === 0)
+      return results;
+    const known = new Set(results.map((event) => event.id));
+    const matcher = createMatcher(filter);
+    for (const { event } of this.entries.values()) {
+      if (known.has(event.id) || isEphemeralKind(event.kind) || !matchesEvent(matcher, event) || !visible(event))
+        continue;
+      if (filter.cursor && event.created_at === filter.cursor[0] && event.id <= filter.cursor[1])
+        continue;
+      results.push(event);
     }
+    return results.length > known.size ? results.sort(compareEvents).slice(0, filter.limit) : results;
+  }
+  own() {
+    return this.export((entry) => entry.own);
+  }
+  all() {
+    return this.export(() => true);
+  }
+  export(include) {
+    return Array.from(this.entries.values()).filter((entry) => include(entry) && !isEphemeralKind(entry.event.kind)).map((entry) => JSON.parse(entry.event.json));
+  }
+  isDeleted(event, address) {
+    if (this.deletions.size === 0 || event.kind === 5)
+      return false;
+    return this.deletions.has(`${event.id}:${event.pubkey}`) || address !== null && (this.deletions.get(address) ?? -1) >= event.created_at;
+  }
+  isSuperseded(event, address) {
+    const current = address !== null && this.latest.get(address);
+    return current ? compareEvents(current, event) < 0 : false;
+  }
+  deletionKeys(event) {
+    return deletionTargets(event).map((target) => target.id ? [`${target.id}:${target.pubkey}`, target.until] : [`${target.kind}:${target.pubkey}:${target.identifier}`, target.until]);
+  }
+  evict(now, retainSince) {
+    const expiry = Math.min(now - RECENT_TTL_MS, retainSince);
+    for (const [id, { event, addedAt, hash }] of this.entries) {
+      const full = this.entries.size >= RECENT_MAX_EVENTS || this.bytes >= RECENT_MAX_BYTES;
+      if (!full && addedAt >= expiry)
+        break;
+      if (addedAt >= expiry)
+        this.completeSince = Math.max(this.completeSince, addedAt + 3e4);
+      this.entries.delete(id);
+      this.bytes -= event.json.length;
+      if (hash && this.hashes.get(hash) === id)
+        this.hashes.delete(hash);
+      const address = eventAddress(event);
+      if (address && this.latest.get(address) === event)
+        this.latest.delete(address);
+      if (event.kind === 5) {
+        for (const [key, until] of this.deletionKeys(event)) {
+          if (this.deletions.get(key) === until)
+            this.deletions.delete(key);
+        }
+      }
+    }
+  }
+};
+__name(_RecentEvents, "RecentEvents");
+var RecentEvents = _RecentEvents;
+var _QueryService = class _QueryService {
+  constructor(env, recents) {
+    this.env = env;
+    this.recents = recents;
+    this.snapshots = /* @__PURE__ */ new Map();
+    this.active = /* @__PURE__ */ new Map();
+    this.bytes = 0;
+    this.archives = [];
+    this.batcher = new Batcher(5, 8, 1e3, (requests) => queryDatabase(requests, this.env).catch(async (error) => {
+      if (!/no such (table|column|index)/i.test(String(error)))
+        throw error;
+      await ensureDatabase(this.env);
+      return queryDatabase(requests, this.env);
+    }));
+  }
+  async query(filters) {
+    const { events } = await this.snapshot(filters);
+    const merged = filters.map((filter, i) => this.recents.merge(filter, events[i]));
+    if (merged.length === 1)
+      return merged[0];
+    return Array.from(new Map(merged.flat().map((event) => [event.id, event])).values()).sort(compareEvents);
+  }
+  snapshot(filters) {
+    const key = JSON.stringify(filters);
+    const cached = this.snapshots.get(key);
+    if (cached) {
+      this.forget(key);
+      if (cached.startedAt > Date.now() - SNAPSHOT_TTL_MS && cached.startedAt >= this.recents.completeSince) {
+        this.remember(key, cached);
+        return Promise.resolve(cached.outcome);
+      }
+    }
+    const active = this.active.get(key);
+    if (active)
+      return active;
+    const startedAt = Date.now();
+    const request = this.batcher.run(filters).then((outcome) => {
+      this.archives = outcome.archives;
+      const bytes = key.length + outcome.events.flat().reduce((total, event) => total + event.json.length, 200);
+      if (bytes <= SNAPSHOT_CACHE_BYTES / 4)
+        this.remember(key, { outcome, startedAt, bytes });
+      return outcome;
+    }).finally(() => this.active.delete(key));
+    this.active.set(key, request);
+    return request;
+  }
+  remember(key, snapshot) {
+    this.snapshots.set(key, snapshot);
+    this.bytes += snapshot.bytes;
+    for (const oldest of this.snapshots.keys()) {
+      if (this.bytes <= SNAPSHOT_CACHE_BYTES)
+        break;
+      this.forget(oldest);
+    }
+  }
+  forget(key) {
+    this.bytes -= this.snapshots.get(key)?.bytes ?? 0;
+    this.snapshots.delete(key);
+  }
+};
+__name(_QueryService, "QueryService");
+var QueryService = _QueryService;
+var _Outbox = class _Outbox {
+  constructor(storage, env) {
+    this.storage = storage;
+    this.env = env;
+    this.groups = [];
+    this.incoming = [];
+    this.sequence = 0;
+    this.bytes = 0;
+    this.committing = false;
+    this.flushing = null;
+    this.alarmAt = 0;
+  }
+  get oldestPending() {
+    return this.groups.length > 0 ? Number(this.groups[0].key.slice(4)) / 1e3 : Infinity;
+  }
+  async restore(onEvent) {
+    for (let startAfter; ; ) {
+      const page = await this.storage.list({ prefix: "out:", limit: 8, startAfter });
+      for (const [key, value] of page) {
+        const items = JSON.parse(value);
+        this.track({ key, count: items.length, bytes: value.length, items });
+        this.sequence = Number(key.slice(4));
+        items.forEach(onEvent);
+        startAfter = key;
+      }
+      if (page.size < 8)
+        break;
+    }
+    if (this.groups.length > 0)
+      void this.flush();
+  }
+  add(item, bytes) {
+    if (this.bytes >= OUTBOX_LIMIT_BYTES)
+      return Promise.reject(new RelayBusyError());
+    return new Promise((resolve, reject) => {
+      this.incoming.push({ item, bytes, resolve, reject });
+      if (!this.committing)
+        void this.commit();
+    });
+  }
+  async wake() {
+    if (this.groups.length === 0)
+      return;
+    this.alarmAt = Date.now() + OUTBOX_ALARM_MS;
+    await this.storage.setAlarm(this.alarmAt);
+    await Promise.race([this.flush(), delay2(OUTBOX_ALARM_MS / 2)]);
+  }
+  flush() {
+    return this.flushing ?? (this.flushing = this.drain().finally(() => {
+      this.flushing = null;
+    }));
+  }
+  async commit() {
+    this.committing = true;
+    while (this.incoming.length > 0) {
+      let count = 0;
+      for (let bytes = 0; count < this.incoming.length && count < OUTBOX_GROUP_EVENTS; count++) {
+        bytes += this.incoming[count].bytes;
+        if (count > 0 && bytes > OUTBOX_GROUP_BYTES)
+          break;
+      }
+      const entries = this.incoming.splice(0, count);
+      try {
+        const items = entries.map((entry) => entry.item);
+        const value = JSON.stringify(items);
+        this.sequence = Math.max(this.sequence + 1, Date.now() * 1e3);
+        const key = `out:${String(this.sequence).padStart(18, "0")}`;
+        void this.storage.put(key, value);
+        if (this.alarmAt < Date.now()) {
+          this.alarmAt = Date.now() + OUTBOX_ALARM_MS;
+          void this.storage.setAlarm(this.alarmAt);
+        }
+        await this.storage.sync();
+        this.track({ key, count, bytes: value.length, items });
+        entries.forEach((entry) => entry.resolve());
+        void this.flush();
+      } catch (error) {
+        entries.forEach((entry) => entry.reject(error));
+      }
+    }
+    this.committing = false;
+  }
+  track(group) {
+    this.bytes += group.bytes;
+    if (this.bytes > OUTBOX_MEMORY_BYTES)
+      group.items = void 0;
+    this.groups.push(group);
+  }
+  async drain() {
+    for (let failures = 0; this.groups.length > 0; ) {
+      let size = 1;
+      for (let events = this.groups[0].count, bytes = this.groups[0].bytes; size < this.groups.length && size < STORAGE_BATCH; size++) {
+        events += this.groups[size].count;
+        bytes += this.groups[size].bytes;
+        if (events > OUTBOX_GROUP_EVENTS || bytes > OUTBOX_GROUP_BYTES)
+          break;
+      }
+      const groups = this.groups.slice(0, size);
+      try {
+        const items = [];
+        for (const group of groups) {
+          items.push(...group.items ?? JSON.parse(await this.storage.get(group.key) ?? "[]"));
+        }
+        if (failures < 4) {
+          await storeEvents(items, this.env);
+        } else {
+          await this.storeIndividually(items);
+        }
+        await this.storage.delete(groups.map((group) => group.key));
+        this.groups.splice(0, size);
+        this.bytes -= groups.reduce((total, group) => total + group.bytes, 0);
+        failures = 0;
+      } catch (error) {
+        failures++;
+        console.error(`Flushing ${groups.length} event groups failed (attempt ${failures}):`, error);
+        if (/no such (table|column|index)/i.test(String(error)))
+          await ensureDatabase(this.env).catch(() => void 0);
+        await delay2(Math.min(3e4, 250 * 2 ** failures) * (0.5 + Math.random() / 2));
+      }
+    }
+  }
+  async storeIndividually(items) {
+    for (const item of items) {
+      try {
+        await storeEvents([item], this.env);
+      } catch (error) {
+        if (!/constraint|too big|malformed|mismatch/i.test(String(error)))
+          throw error;
+        console.error(`Dropping event ${item.event.id} that the database cannot store:`, error);
+      }
+    }
+  }
+};
+__name(_Outbox, "Outbox");
+var Outbox = _Outbox;
+var _EventArchive = class _EventArchive {
+  constructor(storage) {
+    this.storage = storage;
+    this.ready = false;
+  }
+  handle(action, body) {
+    const sql = this.storage.sql;
+    if (!this.ready) {
+      this.storage.transactionSync(() => ARCHIVE_SCHEMA.forEach((statement) => sql.exec(statement)));
+      this.ready = true;
+    }
+    switch (action) {
+      case "append":
+        return this.append(sql, body);
+      case "query":
+        return this.query(sql, body.filter, body.maxBytes);
+      case "delete":
+        return this.delete(sql, body);
+      case "exists":
+        return sql.exec("SELECT id FROM events WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(body)).toArray().map((row) => row.id);
+      default:
+        throw new Error(`Unknown archive action ${action}`);
+    }
+  }
+  append(sql, rows) {
+    this.storage.transactionSync(() => {
+      for (const row of rows) {
+        const inserted = sql.exec(
+          "INSERT OR IGNORE INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          row.id,
+          row.pubkey,
+          row.created_at,
+          row.kind,
+          row.tags,
+          row.content,
+          row.sig
+        );
+        if (inserted.rowsWritten === 0)
+          continue;
+        sql.exec(
+          `INSERT OR IGNORE INTO event_tags_cache_multi (event_id, pubkey, kind, created_at, tag_type, tag_value)
+          SELECT ?, ?, ?, ?, value->>0, value->>1 FROM json_each(?)
+          WHERE value->>0 IN ('p', 'e', 'a', 't', 'd', 'r', 'L', 's', 'u') AND LENGTH(value->>1) <= 1024`,
+          row.id,
+          row.pubkey,
+          row.kind,
+          row.created_at,
+          row.tags
+        );
+        sql.exec(
+          `INSERT INTO tags (event_id, tag_name, tag_value) SELECT ?, value->>0, value->>1 FROM json_each(?)
+          WHERE LENGTH(value->>0) = 1 AND value->>0 NOT IN ('p', 'e', 'a', 't', 'd', 'r', 'L', 's', 'u') AND LENGTH(value->>1) <= 1024`,
+          row.id,
+          row.tags
+        );
+      }
+    });
+    return { bytes: sql.databaseSize };
+  }
+  query(sql, filter, maxBytes) {
+    const query = buildQuery(filter, maxBytes);
+    return sql.exec(query.sql, ...query.params).toArray();
+  }
+  delete(sql, targets) {
+    return this.storage.transactionSync(() => {
+      const ids = JSON.stringify(sql.exec(
+        "SELECT e.id AS id FROM json_each(?) t CROSS JOIN events e WHERE e.id = t.value->>0 AND e.pubkey = t.value->>1",
+        JSON.stringify(targets)
+      ).toArray().map((row) => row.id));
+      for (const [table, column] of [["tags", "event_id"], ["event_tags_cache_multi", "event_id"], ["events", "id"]]) {
+        sql.exec(`DELETE FROM ${table} WHERE ${column} IN (SELECT value FROM json_each(?))`, ids);
+      }
+      return { deleted: JSON.parse(ids).length };
+    });
+  }
+};
+__name(_EventArchive, "EventArchive");
+var EventArchive = _EventArchive;
+var REJECTIONS = {
+  duplicate: [true, "duplicate: already have this event"],
+  deleted: [false, "blocked: this event was deleted by its author"],
+  superseded: [false, "duplicate: a newer version of this event already exists"],
+  repeated: [false, "duplicate: content already exists"]
+};
+var _RelayWebSocket = class _RelayWebSocket {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+    this.sessions = /* @__PURE__ */ new Map();
+    this.connectionsByIp = /* @__PURE__ */ new Map();
+    this.messageLimiters = /* @__PURE__ */ new Map();
+    this.pubkeyLimiters = /* @__PURE__ */ new Map();
+    this.payments = /* @__PURE__ */ new Map();
+    this.accepting = /* @__PURE__ */ new Map();
+    this.live = new LiveIndex();
+    this.recents = new RecentEvents();
+    this.links = /* @__PURE__ */ new Map();
+    this.children = /* @__PURE__ */ new Set();
+    this.unsaved = /* @__PURE__ */ new Set();
+    this.filterValues = 0;
+    this.saveTimer = false;
+    this.name = "";
+    this.announced = false;
+    this.announcing = null;
+    this.queries = new QueryService(env, this.recents);
+    this.outbox = new Outbox(state.storage, env);
+    this.archive = new EventArchive(state.storage);
+    this.eventChecks = new Batcher(2, 100, 5e3, async (items) => {
+      const statuses = await checkEvents(items, env);
+      return items.map((item) => statuses.get(item.event.id) ?? "new");
+    });
+    this.paymentChecks = new Batcher(1, 500, 5e3, async (pubkeys) => {
+      const paid = await hasPaidForRelay(pubkeys, env);
+      return pubkeys.map((pubkey) => paid.has(pubkey));
+    });
+    state.blockConcurrencyWhile(() => this.restore());
+  }
+  async restore() {
+    const sessions = /* @__PURE__ */ new Map();
+    for (const webSocket of this.state.getWebSockets()) {
+      const attachment = webSocket.deserializeAttachment();
+      if (!attachment?.id || !attachment.pubkeys) {
+        webSocket.close(1012, "Service restart");
+        continue;
+      }
+      sessions.set(attachment.id, this.openSession(webSocket, attachment));
+    }
+    this.announced = sessions.size > 0;
+    const storage = this.state.storage;
+    this.name = await storage.get("name") ?? "";
+    for (const key of (await storage.list({ prefix: "child:" })).keys())
+      this.children.add(key.slice(6));
+    const orphans = Array.from((await storage.list({ prefix: "subs:" })).keys());
+    for (let startAfter; ; ) {
+      const page = await storage.list({ prefix: "sub:", limit: 100, startAfter });
+      for (const [key, filters] of page) {
+        startAfter = key;
+        const session = sessions.get(key.slice(4, 40));
+        if (session) {
+          this.subscribe(session, key.slice(41), filters);
+        } else {
+          orphans.push(key);
+        }
+      }
+      if (page.size < 100)
+        break;
+    }
+    await this.deleteKeys(orphans);
+    await this.outbox.restore(({ event, hash }) => this.recents.add(StoredEvent.from(event), true, hash));
+  }
+  async alarm() {
+    await this.outbox.wake();
+  }
+  async fetch(request) {
+    const url = new URL(request.url);
+    const [, scope, action] = url.pathname.split("/");
+    switch (scope) {
+      case "connect":
+        return this.openConnection(request, url);
+      case "peer":
+        return this.handlePeer(action, await request.json());
+      case "archive":
+        try {
+          return Response.json(this.archive.handle(action, await request.json()));
+        } catch (error) {
+          console.error(`Archive ${action} failed:`, error);
+          return new Response(null, { status: /sql is not|SQL is not enabled|not configured/i.test(String(error)) ? 501 : 500 });
+        }
+      default:
+        return new Response("Not found", { status: 404 });
+    }
+  }
+  openConnection(request, url) {
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      return new Response("Expected Upgrade: websocket", { status: 426 });
+    }
+    if (this.sessions.size >= MAX_CONNECTIONS_PER_SHARD || this.filterValues >= MAX_FILTER_VALUES_PER_SHARD) {
+      return new Response("Shard is full", { status: 503 });
+    }
+    const ip = this.normalizeIp(request.headers.get("CF-Connecting-IP") ?? "");
+    if (ip && (this.connectionsByIp.get(ip) ?? 0) >= MAX_CONNECTIONS_PER_IP) {
+      return new Response("Too many connections", { status: 429 });
+    }
+    const name = url.searchParams.get("name") ?? "";
+    if (this.name !== name) {
+      this.name = name;
+      void this.state.storage.put("name", name);
+    }
+    const [client, server] = Object.values(new WebSocketPair());
+    const session = this.openSession(server, {
+      id: crypto.randomUUID(),
+      ip,
+      host: url.searchParams.get("host") ?? "",
+      challenge: AUTH_REQUIRED ? this.createChallenge() : void 0,
+      pubkeys: []
+    });
+    this.state.acceptWebSocket(server);
+    this.saveSession(session);
+    if (session.challenge)
+      this.send(server, ["AUTH", session.challenge]);
+    if (!this.announced)
+      this.announce();
+    ensureDatabase(this.env).catch((error) => console.error("Database initialization failed:", error));
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  // WebSocket Hibernation API handler methods
+  async webSocketMessage(webSocket, message) {
+    const session = this.findSession(webSocket);
+    if (!session)
+      return webSocket.close(1011, "Session not found");
+    if (!this.takeToken(this.messageLimiters, session.ip || session.id, MESSAGE_RATE_LIMIT)) {
+      if (session.violations % 20 === 0)
+        this.notice(session, "rate-limited: too many messages");
+      return this.recordViolation(session);
+    }
+    const size = typeof message === "string" ? encoder2.encode(message).byteLength : message.byteLength;
+    if (size > LIMITS.messageLength) {
+      this.notice(session, `invalid: message is too large (max ${LIMITS.messageLength} bytes)`);
+      return this.recordViolation(session);
+    }
+    let data;
+    try {
+      data = JSON.parse(typeof message === "string" ? message : new TextDecoder().decode(message));
+    } catch {
+      this.notice(session, "invalid: message is not valid JSON");
+      return this.recordViolation(session);
+    }
+    if (!Array.isArray(data)) {
+      this.notice(session, "invalid: message must be a JSON array");
+      return this.recordViolation(session);
+    }
+    switch (data[0]) {
+      case "EVENT":
+        return this.handleEvent(session, data[1], size);
+      case "REQ":
+        return this.handleReq(session, data[1], data.slice(2));
+      case "CLOSE":
+        this.unsubscribe(session, String(data[1]));
+        return;
+      case "AUTH": {
+        const authentication = this.handleAuth(session, data[1]);
+        session.authenticating = authentication;
+        await authentication;
+        if (session.authenticating === authentication)
+          session.authenticating = void 0;
+        return;
+      }
+      case "COUNT":
+        return this.send(session.webSocket, ["CLOSED", String(data[1]).slice(0, LIMITS.subscriptionIdLength), "unsupported: COUNT is not supported"]);
+      default:
+        this.notice(session, "invalid: unknown message type");
+        return this.recordViolation(session);
+    }
+  }
+  async webSocketClose(webSocket, code) {
+    await this.closeSession(webSocket);
+    try {
+      const reserved = code < 1e3 || code > 4999 || code >= 1004 && code <= 1006 || code > 1014 && code < 3e3;
+      webSocket.close(reserved ? 1e3 : code);
+    } catch {
+    }
+  }
+  async webSocketError(webSocket) {
+    await this.closeSession(webSocket);
+  }
+  async handleEvent(session, value, size) {
+    const event = parseEvent(value);
+    if (typeof event === "string") {
+      const id = value?.id;
+      this.send(session.webSocket, ["OK", typeof id === "string" ? id.slice(0, 64) : "", false, event]);
+      return this.recordViolation(session);
+    }
+    if (session.authenticating)
+      await session.authenticating;
+    const pending = this.accepting.get(event.id);
+    const result = pending ? await pending : await this.acceptEvent(session, event, size);
+    const [accepted, reason] = pending && result[0] ? REJECTIONS.duplicate : result;
+    this.send(session.webSocket, ["OK", event.id, accepted, reason]);
+  }
+  async acceptEvent(session, event, size) {
+    const refusal = this.checkPolicy(session, event);
+    if (refusal)
+      return [false, refusal];
+    const recent = this.recents.status(event);
+    if (recent !== "new")
+      return REJECTIONS[recent];
+    try {
+      if (!await this.hasPublishingRights(session, event)) {
+        return [false, `blocked: payment required. Visit https://${session.host} to pay for relay access.`];
+      }
+      if (!await verifyEvent(event)) {
+        this.recordViolation(session);
+        return [false, "invalid: event id or signature is incorrect"];
+      }
+      if (!excludedRateLimitKinds.has(event.kind) && !this.takeToken(this.pubkeyLimiters, event.pubkey, PUBKEY_RATE_LIMIT)) {
+        return [false, "rate-limited: slow down there chief"];
+      }
+      const pending = this.accepting.get(event.id);
+      if (pending)
+        return (await pending)[0] ? REJECTIONS.duplicate : pending;
+      const publication = this.publishEvent(event, size).finally(() => this.accepting.delete(event.id));
+      this.accepting.set(event.id, publication);
+      return await publication;
+    } catch (error) {
+      if (error instanceof RelayBusyError)
+        return [false, "error: relay is busy, try again shortly"];
+      console.error(`Publishing event ${event.id} failed:`, error);
+      return [false, "error: could not process the event, try again shortly"];
+    }
+  }
+  checkPolicy(session, event) {
+    const now = unixTime2();
+    const giftWrap = event.kind === 1059;
+    if (event.kind === 22242)
+      return "invalid: kind 22242 events are for authentication only";
+    if (AUTH_REQUIRED) {
+      if (session.authenticatedPubkeys.size === 0)
+        return "auth-required: authenticate to publish events";
+      if (!giftWrap && !session.authenticatedPubkeys.has(event.pubkey))
+        return "restricted: event pubkey does not match authenticated pubkey";
+    }
+    if (event.tags.some((tag2) => tag2[0] === "-") && !session.authenticatedPubkeys.has(event.pubkey)) {
+      if (!session.challenge) {
+        session.challenge = this.createChallenge();
+        this.saveSession(session);
+        this.send(session.webSocket, ["AUTH", session.challenge]);
+      }
+      return "auth-required: this event may only be published by its author";
+    }
+    if (event.created_at > now + LIMITS.futureSeconds)
+      return "invalid: created_at is too far in the future";
+    const expiration = getExpiration(event.tags);
+    if (expiration !== null && expiration <= now)
+      return "invalid: event has expired";
+    if (!giftWrap && !isPubkeyAllowed(event.pubkey))
+      return "blocked: pubkey not allowed";
+    if (!isEventKindAllowed(event.kind))
+      return `blocked: event kind ${event.kind} not allowed`;
+    const tag = event.tags.find(([name]) => name !== void 0 && !isTagAllowed(name));
+    if (tag)
+      return `blocked: tag '${tag[0].slice(0, 64)}' not allowed`;
+    if (containsBlockedContent(event))
+      return "blocked: content contains blocked phrases";
+    if (countLeadingZeroBits(event.id) < LIMITS.powDifficulty)
+      return `pow: difficulty ${LIMITS.powDifficulty} is required`;
+    return null;
+  }
+  async hasPublishingRights(session, event) {
+    if (!PAY_TO_RELAY_ENABLED)
+      return true;
+    if (event.kind !== 1059)
+      return this.hasPaid([event.pubkey]);
+    const recipients = event.tags.filter((tag) => tag[0] === "p" && /^[0-9a-f]{64}$/.test(tag[1] ?? "")).map((tag) => tag[1]);
+    return this.hasPaid([...session.authenticatedPubkeys, ...recipients.slice(0, 10)]);
+  }
+  async hasPaid(pubkeys) {
+    const now = Date.now();
+    const unknown = [];
+    for (const pubkey of pubkeys) {
+      const cached = this.payments.get(pubkey);
+      if (!cached || cached.expires <= now) {
+        unknown.push(pubkey);
+      } else if (cached.paid) {
+        return true;
+      }
+    }
+    const results = await Promise.all(unknown.map((pubkey) => this.paymentChecks.run(pubkey)));
+    if (this.payments.size > 5e4)
+      this.payments.clear();
+    unknown.forEach((pubkey, i) => this.payments.set(pubkey, { paid: results[i], expires: now + (results[i] ? 6e5 : 1e4) }));
+    return results.includes(true);
+  }
+  async publishEvent(event, size) {
+    if (!await hasValidNip05(event, this.env))
+      return [false, "blocked: a valid NIP-05 identifier is required"];
+    const stored = StoredEvent.from(event);
+    if (isEphemeralKind(event.kind)) {
+      this.distribute(stored, event, this.name);
+      return [true, ""];
+    }
+    const item = { event, hash: await hashContent(event) };
+    const status = this.recents.status(event, item.hash);
+    if (status !== "new")
+      return REJECTIONS[status];
+    const known = await this.checkStored(item);
+    if (known !== "new")
+      return REJECTIONS[known];
+    await this.outbox.add(item, size);
+    this.distribute(stored, event, this.name, item.hash);
+    return [true, ""];
+  }
+  async checkStored(item) {
+    try {
+      const status = await this.eventChecks.run(item);
+      if (status !== "new")
+        return status;
+      const { id, created_at } = item.event;
+      const shards = this.queries.archives.filter((shard) => created_at >= shard.min && created_at <= shard.max);
+      const archived = await Promise.all(shards.map((shard) => callArchive(shard.name, "exists", [id], this.env)));
+      return archived.some((ids) => ids.length > 0) ? "duplicate" : "new";
+    } catch (error) {
+      console.error("Checking stored events failed:", error);
+      return "new";
+    }
+  }
+  async handleReq(session, id, values) {
+    if (typeof id !== "string" || id.length === 0 || id.length > LIMITS.subscriptionIdLength) {
+      return this.notice(session, `invalid: subscription ID must be a string of 1 to ${LIMITS.subscriptionIdLength} characters`);
+    }
+    const refuse = /* @__PURE__ */ __name((reason) => {
+      this.unsubscribe(session, id);
+      this.send(session.webSocket, ["CLOSED", id, reason]);
+    }, "refuse");
+    if (session.authenticating)
+      await session.authenticating;
+    if (AUTH_REQUIRED && session.authenticatedPubkeys.size === 0)
+      return refuse("auth-required: authentication required to subscribe");
+    if (!session.reqRateLimiter.removeToken())
+      return refuse("rate-limited: slow down there chief");
+    const filters = parseFilters(values);
+    if (typeof filters === "string")
+      return refuse(filters);
+    const blocked = filters.flatMap((filter) => filter.kinds?.filter((kind) => !isEventKindAllowed(kind)) ?? []);
+    if (blocked.length > 0)
+      return refuse(`blocked: kinds ${blocked.slice(0, 10).join(", ")} not allowed`);
+    if (AUTH_REQUIRED) {
+      for (const filter of filters) {
+        if (!filter.authors && filter.kinds?.every((kind) => PROTECTED_READ_KINDS.has(kind)) && !filter.tags.some(([name]) => name === "p")) {
+          filter.tags.push(["p", Array.from(session.authenticatedPubkeys).sort()]);
+        }
+      }
+    }
+    this.unsubscribe(session, id);
+    const weight = filters.reduce((total, filter) => total + countFilterValues(filter), 0);
+    if (weight > LIMITS.filterValuesPerRequest)
+      return refuse(`invalid: too many filter values (max ${LIMITS.filterValuesPerRequest})`);
+    if (session.subscriptions.size >= LIMITS.subscriptions)
+      return refuse(`rate-limited: too many subscriptions (max ${LIMITS.subscriptions})`);
+    if (session.filterValues + weight > LIMITS.filterValuesPerSession)
+      return refuse("rate-limited: too many filter values across subscriptions");
+    const subscription = this.subscribe(session, id, filters);
+    subscription.unsaved = JSON.stringify(filters);
+    subscription.sentWhileLoading = /* @__PURE__ */ new Set();
+    this.unsaved.add(subscription);
+    this.scheduleSave();
+    try {
+      if (this.announcing)
+        await this.announcing;
+      const queryable = filters.filter((filter) => filter.limit > 0);
+      const events = queryable.length > 0 ? await this.queries.query(queryable) : [];
+      if (session.subscriptions.get(id) !== subscription)
+        return;
+      for (const event of events) {
+        if (subscription.sentWhileLoading.has(event.id) || !this.canRead(session, event))
+          continue;
+        this.sendText(session.webSocket, subscription.frame + event.json + "]");
+      }
+      subscription.sentWhileLoading = void 0;
+      this.send(session.webSocket, ["EOSE", id]);
+    } catch (error) {
+      if (!(error instanceof RelayBusyError))
+        console.error("Query failed:", error);
+      if (session.subscriptions.get(id) !== subscription)
+        return;
+      refuse(error instanceof RelayBusyError ? "error: relay is busy, try again shortly" : "error: could not complete the query, try again shortly");
+    }
+  }
+  // NIP-42: Handle AUTH message from client
+  async handleAuth(session, value) {
+    const event = parseEvent(value);
+    const reason = typeof event === "string" ? event : await this.checkAuthentication(session, event);
+    const id = typeof event === "string" ? "" : event.id;
+    if (typeof event === "string" || reason) {
+      this.send(session.webSocket, ["OK", id, false, reason]);
+      return this.recordViolation(session);
+    }
+    session.authenticatedPubkeys.add(event.pubkey);
+    this.saveSession(session);
+    this.send(session.webSocket, ["OK", id, true, ""]);
+    if (PAY_TO_RELAY_ENABLED)
+      this.hasPaid([event.pubkey]).catch(() => void 0);
+  }
+  async checkAuthentication(session, event) {
+    const tagValue = /* @__PURE__ */ __name((name) => event.tags.find((tag) => tag[0] === name)?.[1], "tagValue");
+    if (event.kind !== 22242)
+      return "invalid: auth event must be kind 22242";
+    if (Math.abs(unixTime2() - event.created_at) > AUTH_TIMEOUT_MS / 1e3)
+      return "invalid: auth event created_at is too far from current time";
+    if (!session.challenge || tagValue("challenge") !== session.challenge)
+      return "invalid: challenge mismatch";
+    if (session.authenticatedPubkeys.size >= LIMITS.authenticatedPubkeys)
+      return "restricted: too many authenticated pubkeys";
+    try {
+      const expected = session.host.toLowerCase().replace(/:\d+$/, "");
+      if (new URL(tagValue("relay") ?? "").hostname.toLowerCase() !== expected)
+        return `invalid: relay URL mismatch (expected ${expected})`;
+    } catch {
+      return "invalid: missing or malformed relay tag";
+    }
+    return await verifyEvent(event) ? "" : "invalid: event id or signature is incorrect";
+  }
+  distribute(stored, event, source, hash) {
+    const own = source === this.name || this.children.has(source);
+    if (!this.recents.add(stored, own, hash, this.outbox.oldestPending))
+      return;
+    this.deliver(stored);
+    const isPrimary = this.name.endsWith("-primary");
+    const region = this.name.split("-")[1]?.toLowerCase() ?? "";
+    const peers = isPrimary ? [...this.children] : source === this.name && region ? [shardName(region, 0)] : [];
+    if (isPrimary && own)
+      peers.push(...REGIONS.map((name) => shardName(name, 0)));
+    for (const peer of peers) {
+      if (peer !== this.name && peer !== source)
+        this.forward(peer, event);
+    }
+  }
+  deliver(event) {
+    for (const subscription of this.live.match(event)) {
+      if (!this.canRead(subscription.session, event))
+        continue;
+      subscription.sentWhileLoading?.add(event.id);
+      this.sendText(subscription.session.webSocket, subscription.frame + event.json + "]");
+    }
+  }
+  canRead(session, event) {
+    if (!AUTH_REQUIRED || !PROTECTED_READ_KINDS.has(event.kind))
+      return true;
+    return session.authenticatedPubkeys.has(event.pubkey) || event.tags.some((tag) => tag[0] === "p" && session.authenticatedPubkeys.has(tag[1]));
+  }
+  forward(peer, event) {
+    let link = this.links.get(peer);
+    if (!link)
+      this.links.set(peer, link = { events: [], sending: false, idleUntil: 0 });
+    if (link.idleUntil > Date.now())
+      return;
+    if (link.events.length >= PEER_QUEUE_LIMIT)
+      link.events.shift();
+    link.events.push(event);
+    if (!link.sending)
+      void this.drainLink(peer, link);
+  }
+  async drainLink(peer, link) {
+    link.sending = true;
+    for (let failures = 0; link.events.length > 0; ) {
+      let count = 0;
+      for (let bytes = 0; count < link.events.length && count < 200 && bytes < OUTBOX_GROUP_BYTES; count++) {
+        bytes += link.events[count].content.length + 500;
+      }
+      const events = link.events.slice(0, count);
+      try {
+        const { active } = await this.callPeer(peer, "broadcast", { source: this.name, events });
+        link.events.splice(0, count);
+        failures = 0;
+        if (!active) {
+          link.idleUntil = Date.now() + PEER_IDLE_MS;
+          link.events = [];
+          if (this.children.delete(peer))
+            void this.state.storage.delete(`child:${peer}`);
+        }
+      } catch (error) {
+        console.error(`Broadcasting to ${peer} failed:`, error);
+        if (++failures >= 3) {
+          link.events.splice(0, count);
+          failures = 0;
+        }
+        await delay2(250 * 2 ** failures);
+      }
+    }
+    link.sending = false;
+  }
+  async callPeer(peer, action, body) {
+    const response = await getShard(peer, this.env).fetch(new Request(`https://internal/peer/${action}?name=${peer}`, {
+      method: "POST",
+      body: JSON.stringify(body)
+    }));
+    if (!response.ok)
+      throw new Error(`Peer ${peer} responded with ${response.status}`);
+    return await response.json();
+  }
+  handlePeer(action, body) {
+    if (action === "hello") {
+      const link = this.links.get(body.source);
+      if (link)
+        link.idleUntil = 0;
+      const isChild = body.source.includes("-overflow-");
+      if (isChild && !this.children.has(body.source)) {
+        this.children.add(body.source);
+        void this.state.storage.put(`child:${body.source}`, true);
+        if (!this.name) {
+          this.name = shardName(body.source.split("-")[1], 0);
+          void this.state.storage.put("name", this.name);
+        }
+        if (!this.announced)
+          this.announce();
+      }
+      return Response.json({ events: isChild ? this.recents.all() : this.recents.own() });
+    }
+    for (const event of body.events)
+      this.distribute(StoredEvent.from(event), event, body.source);
+    const active = this.sessions.size > 0 || this.children.size > 0;
+    if (!active)
+      this.announced = false;
+    return Response.json({ active });
+  }
+  announce() {
+    this.announced = true;
+    this.recents.completeSince = Date.now();
+    const region = this.name.split("-")[1]?.toLowerCase();
+    if (!region)
+      return;
+    const peers = this.name.endsWith("-primary") ? REGIONS.filter((name) => name !== region).map((name) => shardName(name, 0)) : [shardName(region, 0)];
+    const greetings = Promise.all(peers.map(async (peer) => {
+      const { events } = await this.callPeer(peer, "hello", { source: this.name });
+      for (const event of events)
+        this.distribute(StoredEvent.from(event), event, peer);
+    })).catch((error) => {
+      this.announced = false;
+      console.error("Announcing this shard failed:", error);
+    });
+    const announcing = Promise.race([greetings.then(() => void 0), delay2(1500)]).finally(() => {
+      if (this.announcing === announcing)
+        this.announcing = null;
+    });
+    this.announcing = announcing;
+  }
+  openSession(webSocket, attachment) {
+    const session = {
+      id: attachment.id,
+      webSocket,
+      ip: attachment.ip,
+      host: attachment.host,
+      challenge: attachment.challenge,
+      authenticatedPubkeys: new Set(attachment.pubkeys),
+      subscriptions: /* @__PURE__ */ new Map(),
+      filterValues: 0,
+      violations: 0,
+      reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity)
+    };
+    this.sessions.set(webSocket, session);
+    if (session.ip)
+      this.connectionsByIp.set(session.ip, (this.connectionsByIp.get(session.ip) ?? 0) + 1);
+    return session;
+  }
+  saveSession(session) {
+    session.webSocket.serializeAttachment({
+      id: session.id,
+      ip: session.ip,
+      host: session.host,
+      challenge: session.challenge,
+      pubkeys: Array.from(session.authenticatedPubkeys)
+    });
+  }
+  findSession(webSocket) {
+    const session = this.sessions.get(webSocket);
+    if (session)
+      return session;
+    const id = webSocket.deserializeAttachment()?.id;
+    return Array.from(this.sessions.values()).find((candidate) => candidate.id === id);
+  }
+  async closeSession(webSocket) {
+    const session = this.findSession(webSocket);
+    if (!session)
+      return;
+    this.sessions.delete(session.webSocket);
+    const connections = (this.connectionsByIp.get(session.ip) ?? 1) - 1;
+    if (connections > 0) {
+      this.connectionsByIp.set(session.ip, connections);
+    } else {
+      this.connectionsByIp.delete(session.ip);
+    }
+    const saved = Array.from(session.subscriptions.keys()).map((id) => this.unsubscribe(session, id, false)).filter((key) => key !== null);
+    await this.deleteKeys(saved);
+  }
+  subscribe(session, id, filters) {
+    const weight = filters.reduce((total, filter) => total + countFilterValues(filter), 0);
+    const subscription = { id, session, frame: `["EVENT",${JSON.stringify(id)},`, filters: [], weight, matchedAt: 0 };
+    this.live.add(subscription, filters);
+    session.subscriptions.set(id, subscription);
+    session.filterValues += weight;
+    this.filterValues += weight;
+    return subscription;
+  }
+  unsubscribe(session, id, remove = true) {
+    const subscription = session.subscriptions.get(id);
+    if (!subscription)
+      return null;
+    session.subscriptions.delete(id);
+    session.filterValues -= subscription.weight;
+    this.filterValues -= subscription.weight;
+    this.live.remove(subscription);
+    if (this.unsaved.delete(subscription))
+      return null;
+    const key = this.subscriptionKey(subscription);
+    if (remove)
+      void this.state.storage.delete(key);
+    return key;
+  }
+  subscriptionKey(subscription) {
+    return `sub:${subscription.session.id}:${subscription.id}`;
+  }
+  scheduleSave() {
+    if (this.saveTimer)
+      return;
+    this.saveTimer = true;
+    setTimeout(() => {
+      this.saveTimer = false;
+      for (const subscription of this.unsaved) {
+        void this.state.storage.put(this.subscriptionKey(subscription), JSON.parse(subscription.unsaved));
+        subscription.unsaved = void 0;
+      }
+      this.unsaved.clear();
+    }, SAVE_DELAY_MS);
+  }
+  async deleteKeys(keys) {
+    for (let i = 0; i < keys.length; i += STORAGE_BATCH) {
+      await this.state.storage.delete(keys.slice(i, i + STORAGE_BATCH));
+    }
+  }
+  takeToken(limiters, key, limit) {
+    let limiter = limiters.get(key);
+    if (!limiter) {
+      if (limiters.size >= 2e4) {
+        for (const [other, candidate] of limiters) {
+          if (candidate.isIdle())
+            limiters.delete(other);
+        }
+      }
+      limiters.set(key, limiter = new RateLimiter(limit.rate, limit.capacity));
+    }
+    return limiter.removeToken();
+  }
+  recordViolation(session) {
+    if (++session.violations < MAX_VIOLATIONS)
+      return;
+    session.webSocket.close(1008, "Too many invalid or excessive messages");
+    void this.closeSession(session.webSocket);
+  }
+  normalizeIp(ip) {
+    if (!ip.includes(":"))
+      return ip;
+    const [head, tail] = ip.toLowerCase().split("::");
+    const left = head ? head.split(":") : [];
+    const right = tail ? tail.split(":") : [];
+    const groups = tail === void 0 ? left : [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill("0"), ...right];
+    return groups.slice(0, 4).join(":");
   }
   // NIP-42: Generate a cryptographically secure challenge string
-  generateAuthChallenge() {
-    const array = new Uint8Array(32);
-    crypto.getRandomValues(array);
-    return Array.from(array, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  createChallenge() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) => byte.toString(16).padStart(2, "0")).join("");
   }
-  sendOK(ws, eventId, status, message) {
-    try {
-      const okMessage = ["OK", eventId, status, message || ""];
-      ws.send(JSON.stringify(okMessage));
-    } catch (error) {
-      console.error("Error sending OK:", error);
-    }
+  notice(session, message) {
+    this.send(session.webSocket, ["NOTICE", message]);
   }
-  sendError(ws, message) {
-    try {
-      const noticeMessage = ["NOTICE", message];
-      ws.send(JSON.stringify(noticeMessage));
-    } catch (error) {
-      console.error("Error sending NOTICE:", error);
-    }
+  send(webSocket, message) {
+    this.sendText(webSocket, JSON.stringify(message));
   }
-  sendEOSE(ws, subscriptionId) {
+  sendText(webSocket, text) {
     try {
-      const eoseMessage = ["EOSE", subscriptionId];
-      ws.send(JSON.stringify(eoseMessage));
-    } catch (error) {
-      console.error("Error sending EOSE:", error);
-    }
-  }
-  sendClosed(ws, subscriptionId, message) {
-    try {
-      const closedMessage = ["CLOSED", subscriptionId, message];
-      ws.send(JSON.stringify(closedMessage));
-    } catch (error) {
-      console.error("Error sending CLOSED:", error);
-    }
-  }
-  sendEvent(ws, subscriptionId, event) {
-    try {
-      const eventMessage = ["EVENT", subscriptionId, event];
-      ws.send(JSON.stringify(eventMessage));
-    } catch (error) {
-      console.error("Error sending EVENT:", error);
+      webSocket.send(text);
+    } catch {
     }
   }
 };
 __name(_RelayWebSocket, "RelayWebSocket");
-// Define allowed endpoints
-_RelayWebSocket.ALLOWED_ENDPOINTS = [
-  "relay-WNAM-primary",
-  // Western North America
-  "relay-ENAM-primary",
-  // Eastern North America
-  "relay-WEUR-primary",
-  // Western Europe
-  "relay-EEUR-primary",
-  // Eastern Europe
-  "relay-APAC-primary",
-  // Asia-Pacific
-  "relay-OC-primary",
-  // Oceania
-  "relay-SAM-primary",
-  // South America (redirects to enam)
-  "relay-AFR-primary",
-  // Africa (redirects to weur)
-  "relay-ME-primary"
-  // Middle East (redirects to eeur)
-];
-// Map endpoints to their proper location hints
-_RelayWebSocket.ENDPOINT_HINTS = {
-  "relay-WNAM-primary": "wnam",
-  "relay-ENAM-primary": "enam",
-  "relay-WEUR-primary": "weur",
-  "relay-EEUR-primary": "eeur",
-  "relay-APAC-primary": "apac",
-  "relay-OC-primary": "oc",
-  "relay-SAM-primary": "enam",
-  // SAM redirects to ENAM
-  "relay-AFR-primary": "weur",
-  // AFR redirects to WEUR
-  "relay-ME-primary": "eeur"
-  // ME redirects to EEUR
-};
 var RelayWebSocket = _RelayWebSocket;
 export {
   RelayWebSocket,

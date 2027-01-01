@@ -9,16 +9,20 @@ export interface NostrEvent {
   sig: string;
 }
 
-export interface NostrFilter {
+export interface QueryFilter {
   ids?: string[];
   authors?: string[];
   kinds?: number[];
+  tags: Array<[string, string[]]>;
   since?: number;
   until?: number;
-  limit?: number;
-  cursor?: string;
-  [key: string]: any;
+  limit: number;
+  cursor?: [number, string];
 }
+
+export const isReplaceableKind = (kind: number) => kind === 0 || kind === 3 || (kind >= 10000 && kind < 20000);
+export const isEphemeralKind = (kind: number) => kind >= 20000 && kind < 30000;
+export const isAddressableKind = (kind: number) => kind >= 30000 && kind < 40000;
 
 export interface RelayInfo {
   name: string;
@@ -42,14 +46,58 @@ export interface RelayInfo {
   };
 }
 
-export interface Subscription {
-  id: string;
-  filters: NostrFilter[];
+export class StoredEvent {
+  readonly json: string;
+  private parsedTags?: string[][];
+  private expiration?: number | null;
+
+  constructor(
+    readonly id: string,
+    readonly pubkey: string,
+    readonly created_at: number,
+    readonly kind: number,
+    private readonly rawTags: string,
+    content: string,
+    sig: string
+  ) {
+    this.json = `{"id":${JSON.stringify(id)},"pubkey":${JSON.stringify(pubkey)},"created_at":${created_at},"kind":${kind},"tags":${rawTags},"content":${JSON.stringify(content)},"sig":${JSON.stringify(sig)}}`;
+  }
+
+  static from(event: NostrEvent): StoredEvent {
+    return new StoredEvent(event.id, event.pubkey, event.created_at, event.kind, JSON.stringify(event.tags), event.content, event.sig);
+  }
+
+  get tags(): string[][] {
+    return this.parsedTags ??= JSON.parse(this.rawTags) as string[][];
+  }
+
+  isExpired(now: number): boolean {
+    if (this.expiration === undefined) {
+      this.expiration = this.rawTags.includes('"expiration"') ? getExpiration(this.tags) : null;
+    }
+    return this.expiration !== null && this.expiration <= now;
+  }
 }
 
-export interface QueryResult {
-  events: NostrEvent[];
-  bookmark: string | null;
+export function getExpiration(tags: string[][]): number | null {
+  const value = Number(tags.find(tag => tag[0] === 'expiration')?.[1]);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+export type SaveStatus = 'new' | 'duplicate' | 'superseded' | 'deleted' | 'repeated';
+
+export interface PendingEvent {
+  event: NostrEvent;
+  hash?: string;
+}
+
+export interface ArchiveShard {
+  name: string;
+  from: number;
+  to: number | null;
+  min: number;
+  max: number;
+  bytes: number;
 }
 
 // Worker environment type
@@ -64,19 +112,50 @@ export interface RateLimiterConfig {
   capacity: number;
 }
 
+export interface EventMatcher {
+  ids?: Set<string>;
+  authors?: Set<string>;
+  kinds?: Set<number>;
+  tags: Array<[string, Set<string>]>;
+  since?: number;
+  until?: number;
+}
+
+export interface LiveFilter extends EventMatcher {
+  subscription: LiveSubscription;
+  buckets: FilterBucket[];
+}
+
+export interface FilterBucket {
+  owner: Map<string | number, FilterBucket>;
+  key: string | number;
+  filters: LiveFilter[];
+}
+
+export interface LiveSubscription {
+  id: string;
+  session: WebSocketSession;
+  frame: string;
+  filters: LiveFilter[];
+  weight: number;
+  matchedAt: number;
+  unsaved?: string;
+  sentWhileLoading?: Set<string>;
+}
+
 export interface WebSocketSession {
   id: string;
   webSocket: WebSocket;
-  subscriptions: Map<string, NostrFilter[]>;
-  pubkeyRateLimiter: RateLimiter;
-  reqRateLimiter: RateLimiter;
-  bookmark: string;
+  ip: string;
   host: string;
   // NIP-42 Authentication
   challenge?: string;
   authenticatedPubkeys: Set<string>;
-  // Pay-to-relay: cached per-session, checked at AUTH time
-  hasPaid?: boolean;
+  subscriptions: Map<string, LiveSubscription>;
+  filterValues: number;
+  violations: number;
+  authenticating?: Promise<void>;
+  reqRateLimiter: RateLimiter;
 }
 
 export class RateLimiter {
@@ -101,11 +180,14 @@ export class RateLimiter {
     return true;
   }
 
+  isIdle(): boolean {
+    this.refill();
+    return this.tokens >= this.capacity;
+  }
+
   private refill(): void {
     const now = Date.now();
-    const elapsedTime = now - this.lastRefillTime;
-    const tokensToAdd = Math.floor(elapsedTime * this.fillRate);
-    this.tokens = Math.min(this.capacity, this.tokens + tokensToAdd);
+    this.tokens = Math.min(this.capacity, this.tokens + (now - this.lastRefillTime) * this.fillRate);
     this.lastRefillTime = now;
   }
 }
@@ -122,7 +204,7 @@ export type NostrMessage =
   | ["EOSE", string]
   | ["OK", string, boolean, string]
   | ["NOTICE", string]
-  | ["REQ", string, ...NostrFilter[]]
+  | ["REQ", string, ...object[]]
   | ["CLOSE", string]
   | ["CLOSED", string, string]
   | ["AUTH", string]           // Relay sends challenge string
@@ -136,23 +218,9 @@ export interface WebSocketEventMap {
   "open": Event;
 }
 
-// Request body types for internal RPC calls
-export interface BroadcastEventRequest {
-  event: NostrEvent;
-}
-
-// Simplified DO-to-DO broadcast request
 export interface DOBroadcastRequest {
-  event: NostrEvent;
-  sourceDoId: string;
-}
-
-// Health check response
-export interface HealthCheckResponse {
-  status: string;
-  doName: string;
-  sessions: number;
-  activeWebSockets: number;
+  source: string;
+  events: NostrEvent[];
 }
 
 // Durable Object interface with hibernation support

@@ -1,1347 +1,1272 @@
-import { NostrEvent, NostrFilter, RateLimiter, WebSocketSession, Env, DOBroadcastRequest, QueryResult } from './types';
+import {
+  DOBroadcastRequest,
+  Env,
+  EventMatcher,
+  FilterBucket,
+  LiveFilter,
+  LiveSubscription,
+  NostrEvent,
+  PendingEvent,
+  QueryFilter,
+  RateLimiter,
+  RateLimiterConfig,
+  SaveStatus,
+  StoredEvent,
+  WebSocketSession,
+  getExpiration,
+  isEphemeralKind
+} from './types';
 import {
   PUBKEY_RATE_LIMIT,
   REQ_RATE_LIMIT,
+  MESSAGE_RATE_LIMIT,
   PAY_TO_RELAY_ENABLED,
   AUTH_REQUIRED,
   AUTH_TIMEOUT_MS,
+  MAX_CONNECTIONS_PER_IP,
+  MAX_CONNECTIONS_PER_SHARD,
+  MAX_FILTER_VALUES_PER_SHARD,
+  PROTECTED_READ_KINDS,
+  LIMITS,
   isPubkeyAllowed,
   isEventKindAllowed,
   containsBlockedContent,
   isTagAllowed,
   excludedRateLimitKinds
 } from './config';
-import { verifyEventSignature, hasPaidForRelay, processEvent, queryEvents } from './relay-worker';
+import {
+  ARCHIVE_SCHEMA,
+  EventRow,
+  QueryOutcome,
+  REGIONS,
+  buildQuery,
+  callArchive,
+  checkEvents,
+  compareEvents,
+  countFilterValues,
+  countLeadingZeroBits,
+  deletionTargets,
+  ensureDatabase,
+  eventAddress,
+  getShard,
+  hasPaidForRelay,
+  hasValidNip05,
+  hashContent,
+  parseEvent,
+  parseFilters,
+  queryDatabase,
+  shardName,
+  storeEvents,
+  verifyEvent
+} from './relay-worker';
 
-// Session attachment data structure (minimal - auth state stored in session)
 interface SessionAttachment {
-  sessionId: string;
-  bookmark: string;
+  id: string;
+  ip: string;
   host: string;
-  doName: string;
-  hasPaid?: boolean;
-  // NIP-42: Persist auth state across hibernation
-  authenticatedPubkeys?: string[];
   challenge?: string;
+  pubkeys: string[];
 }
 
-// Cache entry interface with access tracking
-interface CacheEntry {
-  result: QueryResult;
-  timestamp: number;
-  accessCount: number;
-  lastAccessed: number;
+interface PeerLink {
+  events: NostrEvent[];
+  sending: boolean;
+  idleUntil: number;
 }
 
-// Payment cache entry
-interface PaymentCacheEntry {
-  hasPaid: boolean;
-  timestamp: number;
+interface OutboxGroup {
+  key: string;
+  count: number;
+  bytes: number;
+  items?: PendingEvent[];
 }
+
+const SNAPSHOT_TTL_MS = 60000;
+const SNAPSHOT_CACHE_BYTES = 24 * 1024 * 1024;
+const RECENT_TTL_MS = 180000;
+const RECENT_MAX_EVENTS = 10000;
+const RECENT_MAX_BYTES = 16 * 1024 * 1024;
+const PEER_IDLE_MS = 120000;
+const PEER_QUEUE_LIMIT = 5000;
+const OUTBOX_GROUP_EVENTS = 250;
+const OUTBOX_GROUP_BYTES = 768 * 1024;
+const OUTBOX_MEMORY_BYTES = 16 * 1024 * 1024;
+const OUTBOX_LIMIT_BYTES = 1024 * 1024 * 1024;
+const OUTBOX_ALARM_MS = 60000;
+const SAVE_DELAY_MS = 3000;
+const STORAGE_BATCH = 128;
+const MAX_VIOLATIONS = 200;
+
+const encoder = new TextEncoder();
+const unixTime = () => Math.floor(Date.now() / 1000);
+const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+class RelayBusyError extends Error { }
+
+class Batcher<T, R> {
+  private queue: Array<{ item: T; resolve: (result: R) => void; reject: (error: unknown) => void }> = [];
+  private running = 0;
+
+  constructor(
+    private readonly maxRunning: number,
+    private readonly maxItems: number,
+    private readonly maxQueued: number,
+    private readonly execute: (items: T[]) => Promise<R[]>
+  ) { }
+
+  run(item: T): Promise<R> {
+    if (this.queue.length >= this.maxQueued) return Promise.reject(new RelayBusyError());
+    return new Promise((resolve, reject) => {
+      this.queue.push({ item, resolve, reject });
+      this.drain();
+    });
+  }
+
+  private drain(): void {
+    while (this.running < this.maxRunning && this.queue.length > 0) {
+      const size = Math.min(this.maxItems, Math.ceil(this.queue.length / (this.maxRunning - this.running)));
+      const group = this.queue.splice(0, size);
+      this.running++;
+      this.process(group).finally(() => {
+        this.running--;
+        this.drain();
+      });
+    }
+  }
+
+  private async process(group: typeof this.queue): Promise<void> {
+    try {
+      const results = await this.execute(group.map(entry => entry.item));
+      group.forEach((entry, i) => entry.resolve(results[i]));
+    } catch (error) {
+      if (group.length === 1) return group[0].reject(error);
+      for (const entry of group) await this.process([entry]);
+    }
+  }
+}
+
+function createMatcher(filter: QueryFilter): EventMatcher {
+  return {
+    ids: filter.ids && new Set(filter.ids),
+    authors: filter.authors && new Set(filter.authors),
+    kinds: filter.kinds && new Set(filter.kinds),
+    tags: filter.tags.map(([name, values]) => [name, new Set(values)]),
+    since: filter.since,
+    until: filter.cursor ? Math.min(filter.until ?? Infinity, filter.cursor[0]) : filter.until
+  };
+}
+
+function matchesEvent(matcher: EventMatcher, event: StoredEvent): boolean {
+  if (matcher.kinds && !matcher.kinds.has(event.kind)) return false;
+  if (matcher.since !== undefined && event.created_at < matcher.since) return false;
+  if (matcher.until !== undefined && event.created_at > matcher.until) return false;
+  if (matcher.authors && !matcher.authors.has(event.pubkey)) return false;
+  if (matcher.ids && !matcher.ids.has(event.id)) return false;
+  return matcher.tags.every(([name, values]) => event.tags.some(tag => tag[0] === name && values.has(tag[1])));
+}
+
+class LiveIndex {
+  private readonly ids = new Map<string | number, FilterBucket>();
+  private readonly authors = new Map<string | number, FilterBucket>();
+  private readonly kinds = new Map<string | number, FilterBucket>();
+  private readonly unfiltered = new Map<string | number, FilterBucket>();
+  private readonly tags = new Map<string, Map<string | number, FilterBucket>>();
+  private round = 0;
+
+  add(subscription: LiveSubscription, filters: QueryFilter[]): void {
+    for (const filter of filters) {
+      const entry: LiveFilter = { ...createMatcher(filter), until: filter.until, subscription, buckets: [] };
+      const tag = filter.tags.reduce<[string, string[]] | undefined>((best, item) => !best || item[1].length < best[1].length ? item : best, undefined);
+      if (filter.ids) {
+        entry.ids = undefined;
+        this.index(entry, this.ids, filter.ids);
+      } else if (tag && (!filter.authors || tag[1].length <= filter.authors.length)) {
+        entry.tags = entry.tags.filter(([name]) => name !== tag[0]);
+        let values = this.tags.get(tag[0]);
+        if (!values) this.tags.set(tag[0], values = new Map());
+        this.index(entry, values, tag[1]);
+      } else if (filter.authors) {
+        entry.authors = undefined;
+        this.index(entry, this.authors, filter.authors);
+      } else if (filter.kinds) {
+        entry.kinds = undefined;
+        this.index(entry, this.kinds, filter.kinds);
+      } else {
+        this.index(entry, this.unfiltered, [0]);
+      }
+      subscription.filters.push(entry);
+    }
+  }
+
+  remove(subscription: LiveSubscription): void {
+    for (const filter of subscription.filters) {
+      for (const bucket of filter.buckets) {
+        const position = bucket.filters.indexOf(filter);
+        const last = bucket.filters.pop()!;
+        if (last !== filter) bucket.filters[position] = last;
+        if (bucket.filters.length === 0) bucket.owner.delete(bucket.key);
+      }
+    }
+    subscription.filters = [];
+  }
+
+  match(event: StoredEvent): LiveSubscription[] {
+    const matched: LiveSubscription[] = [];
+    const round = ++this.round;
+    const visit = (bucket: FilterBucket | undefined) => {
+      if (!bucket) return;
+      for (const filter of bucket.filters) {
+        if (filter.subscription.matchedAt === round || !matchesEvent(filter, event)) continue;
+        filter.subscription.matchedAt = round;
+        matched.push(filter.subscription);
+      }
+    };
+    visit(this.ids.get(event.id));
+    visit(this.authors.get(event.pubkey));
+    visit(this.kinds.get(event.kind));
+    visit(this.unfiltered.get(0));
+    if (this.tags.size > 0) {
+      for (const tag of event.tags) visit(this.tags.get(tag[0])?.get(tag[1]));
+    }
+    return matched;
+  }
+
+  private index(filter: LiveFilter, owner: Map<string | number, FilterBucket>, keys: readonly (string | number)[]): void {
+    for (const key of keys) {
+      let bucket = owner.get(key);
+      if (!bucket) owner.set(key, bucket = { owner, key, filters: [] });
+      bucket.filters.push(filter);
+      filter.buckets.push(bucket);
+    }
+  }
+}
+
+class RecentEvents {
+  private readonly entries = new Map<string, { event: StoredEvent; addedAt: number; own: boolean; hash?: string }>();
+  private readonly latest = new Map<string, StoredEvent>();
+  private readonly deletions = new Map<string, number>();
+  private readonly hashes = new Map<string, string>();
+  private bytes = 0;
+  completeSince = Date.now();
+
+  add(event: StoredEvent, own: boolean, hash?: string, retainSince = Infinity): boolean {
+    if (this.entries.has(event.id)) return false;
+    const now = Date.now();
+    this.evict(now, retainSince);
+    this.entries.set(event.id, { event, addedAt: now, own, hash });
+    this.bytes += event.json.length;
+    if (hash) this.hashes.set(hash, event.id);
+    const address = eventAddress(event);
+    if (address) {
+      const current = this.latest.get(address);
+      if (!current || compareEvents(event, current) < 0) this.latest.set(address, event);
+    }
+    if (event.kind === 5) {
+      for (const [key, until] of this.deletionKeys(event)) {
+        this.deletions.set(key, Math.max(until, this.deletions.get(key) ?? 0));
+      }
+    }
+    return true;
+  }
+
+  status(event: NostrEvent, hash?: string): SaveStatus {
+    const address = eventAddress(event);
+    if (this.isDeleted(event, address)) return 'deleted';
+    if (this.entries.has(event.id)) return 'duplicate';
+    if (this.isSuperseded(event, address)) return 'superseded';
+    if (hash && this.hashes.has(hash)) return 'repeated';
+    return 'new';
+  }
+
+  merge(filter: QueryFilter, stored: StoredEvent[]): StoredEvent[] {
+    const now = unixTime();
+    const visible = (event: StoredEvent) => {
+      if (event.isExpired(now)) return false;
+      if (this.entries.size === 0) return true;
+      const address = eventAddress(event);
+      return !this.isDeleted(event, address) && !this.isSuperseded(event, address);
+    };
+    const results = stored.filter(visible);
+    if (this.entries.size === 0) return results;
+    const known = new Set(results.map(event => event.id));
+    const matcher = createMatcher(filter);
+    for (const { event } of this.entries.values()) {
+      if (known.has(event.id) || isEphemeralKind(event.kind) || !matchesEvent(matcher, event) || !visible(event)) continue;
+      if (filter.cursor && event.created_at === filter.cursor[0] && event.id <= filter.cursor[1]) continue;
+      results.push(event);
+    }
+    return results.length > known.size ? results.sort(compareEvents).slice(0, filter.limit) : results;
+  }
+
+  own(): NostrEvent[] {
+    return this.export(entry => entry.own);
+  }
+
+  all(): NostrEvent[] {
+    return this.export(() => true);
+  }
+
+  private export(include: (entry: { own: boolean }) => boolean): NostrEvent[] {
+    return Array.from(this.entries.values()).filter(entry => include(entry) && !isEphemeralKind(entry.event.kind))
+      .map(entry => JSON.parse(entry.event.json) as NostrEvent);
+  }
+
+  private isDeleted(event: NostrEvent | StoredEvent, address: string | null): boolean {
+    if (this.deletions.size === 0 || event.kind === 5) return false;
+    return this.deletions.has(`${event.id}:${event.pubkey}`)
+      || (address !== null && (this.deletions.get(address) ?? -1) >= event.created_at);
+  }
+
+  private isSuperseded(event: NostrEvent | StoredEvent, address: string | null): boolean {
+    const current = address !== null && this.latest.get(address);
+    return current ? compareEvents(current, event) < 0 : false;
+  }
+
+  private deletionKeys(event: StoredEvent): Array<[string, number]> {
+    return deletionTargets(event).map(target => target.id
+      ? [`${target.id}:${target.pubkey}`, target.until]
+      : [`${target.kind}:${target.pubkey}:${target.identifier}`, target.until]);
+  }
+
+  private evict(now: number, retainSince: number): void {
+    const expiry = Math.min(now - RECENT_TTL_MS, retainSince);
+    for (const [id, { event, addedAt, hash }] of this.entries) {
+      const full = this.entries.size >= RECENT_MAX_EVENTS || this.bytes >= RECENT_MAX_BYTES;
+      if (!full && addedAt >= expiry) break;
+      if (addedAt >= expiry) this.completeSince = Math.max(this.completeSince, addedAt + 30000);
+      this.entries.delete(id);
+      this.bytes -= event.json.length;
+      if (hash && this.hashes.get(hash) === id) this.hashes.delete(hash);
+      const address = eventAddress(event);
+      if (address && this.latest.get(address) === event) this.latest.delete(address);
+      if (event.kind === 5) {
+        for (const [key, until] of this.deletionKeys(event)) {
+          if (this.deletions.get(key) === until) this.deletions.delete(key);
+        }
+      }
+    }
+  }
+}
+
+class QueryService {
+  private readonly snapshots = new Map<string, { outcome: QueryOutcome; startedAt: number; bytes: number }>();
+  private readonly active = new Map<string, Promise<QueryOutcome>>();
+  private readonly batcher: Batcher<QueryFilter[], QueryOutcome>;
+  private bytes = 0;
+  archives: QueryOutcome['archives'] = [];
+
+  constructor(private readonly env: Env, private readonly recents: RecentEvents) {
+    this.batcher = new Batcher(5, 8, 1000, requests => queryDatabase(requests, this.env).catch(async error => {
+      if (!/no such (table|column|index)/i.test(String(error))) throw error;
+      await ensureDatabase(this.env);
+      return queryDatabase(requests, this.env);
+    }));
+  }
+
+  async query(filters: QueryFilter[]): Promise<StoredEvent[]> {
+    const { events } = await this.snapshot(filters);
+    const merged = filters.map((filter, i) => this.recents.merge(filter, events[i]));
+    if (merged.length === 1) return merged[0];
+    return Array.from(new Map(merged.flat().map(event => [event.id, event])).values()).sort(compareEvents);
+  }
+
+  private snapshot(filters: QueryFilter[]): Promise<QueryOutcome> {
+    const key = JSON.stringify(filters);
+    const cached = this.snapshots.get(key);
+    if (cached) {
+      this.forget(key);
+      if (cached.startedAt > Date.now() - SNAPSHOT_TTL_MS && cached.startedAt >= this.recents.completeSince) {
+        this.remember(key, cached);
+        return Promise.resolve(cached.outcome);
+      }
+    }
+    const active = this.active.get(key);
+    if (active) return active;
+    const startedAt = Date.now();
+    const request = this.batcher.run(filters).then(outcome => {
+      this.archives = outcome.archives;
+      const bytes = key.length + outcome.events.flat().reduce((total, event) => total + event.json.length, 200);
+      if (bytes <= SNAPSHOT_CACHE_BYTES / 4) this.remember(key, { outcome, startedAt, bytes });
+      return outcome;
+    }).finally(() => this.active.delete(key));
+    this.active.set(key, request);
+    return request;
+  }
+
+  private remember(key: string, snapshot: { outcome: QueryOutcome; startedAt: number; bytes: number }): void {
+    this.snapshots.set(key, snapshot);
+    this.bytes += snapshot.bytes;
+    for (const oldest of this.snapshots.keys()) {
+      if (this.bytes <= SNAPSHOT_CACHE_BYTES) break;
+      this.forget(oldest);
+    }
+  }
+
+  private forget(key: string): void {
+    this.bytes -= this.snapshots.get(key)?.bytes ?? 0;
+    this.snapshots.delete(key);
+  }
+}
+
+class Outbox {
+  private readonly groups: OutboxGroup[] = [];
+  private incoming: Array<{ item: PendingEvent; bytes: number; resolve: () => void; reject: (error: unknown) => void }> = [];
+  private sequence = 0;
+  private bytes = 0;
+  private committing = false;
+  private flushing: Promise<void> | null = null;
+  private alarmAt = 0;
+
+  constructor(private readonly storage: DurableObjectStorage, private readonly env: Env) { }
+
+  get oldestPending(): number {
+    return this.groups.length > 0 ? Number(this.groups[0].key.slice(4)) / 1000 : Infinity;
+  }
+
+  async restore(onEvent: (item: PendingEvent) => void): Promise<void> {
+    for (let startAfter: string | undefined; ;) {
+      const page: Map<string, string> = await this.storage.list<string>({ prefix: 'out:', limit: 8, startAfter });
+      for (const [key, value] of page) {
+        const items = JSON.parse(value) as PendingEvent[];
+        this.track({ key, count: items.length, bytes: value.length, items });
+        this.sequence = Number(key.slice(4));
+        items.forEach(onEvent);
+        startAfter = key;
+      }
+      if (page.size < 8) break;
+    }
+    if (this.groups.length > 0) void this.flush();
+  }
+
+  add(item: PendingEvent, bytes: number): Promise<void> {
+    if (this.bytes >= OUTBOX_LIMIT_BYTES) return Promise.reject(new RelayBusyError());
+    return new Promise((resolve, reject) => {
+      this.incoming.push({ item, bytes, resolve, reject });
+      if (!this.committing) void this.commit();
+    });
+  }
+
+  async wake(): Promise<void> {
+    if (this.groups.length === 0) return;
+    this.alarmAt = Date.now() + OUTBOX_ALARM_MS;
+    await this.storage.setAlarm(this.alarmAt);
+    await Promise.race([this.flush(), delay(OUTBOX_ALARM_MS / 2)]);
+  }
+
+  flush(): Promise<void> {
+    return this.flushing ??= this.drain().finally(() => { this.flushing = null; });
+  }
+
+  private async commit(): Promise<void> {
+    this.committing = true;
+    while (this.incoming.length > 0) {
+      let count = 0;
+      for (let bytes = 0; count < this.incoming.length && count < OUTBOX_GROUP_EVENTS; count++) {
+        bytes += this.incoming[count].bytes;
+        if (count > 0 && bytes > OUTBOX_GROUP_BYTES) break;
+      }
+      const entries = this.incoming.splice(0, count);
+      try {
+        const items = entries.map(entry => entry.item);
+        const value = JSON.stringify(items);
+        this.sequence = Math.max(this.sequence + 1, Date.now() * 1000);
+        const key = `out:${String(this.sequence).padStart(18, '0')}`;
+        void this.storage.put(key, value);
+        if (this.alarmAt < Date.now()) {
+          this.alarmAt = Date.now() + OUTBOX_ALARM_MS;
+          void this.storage.setAlarm(this.alarmAt);
+        }
+        await this.storage.sync();
+        this.track({ key, count, bytes: value.length, items });
+        entries.forEach(entry => entry.resolve());
+        void this.flush();
+      } catch (error) {
+        entries.forEach(entry => entry.reject(error));
+      }
+    }
+    this.committing = false;
+  }
+
+  private track(group: OutboxGroup): void {
+    this.bytes += group.bytes;
+    if (this.bytes > OUTBOX_MEMORY_BYTES) group.items = undefined;
+    this.groups.push(group);
+  }
+
+  private async drain(): Promise<void> {
+    for (let failures = 0; this.groups.length > 0;) {
+      let size = 1;
+      for (let events = this.groups[0].count, bytes = this.groups[0].bytes; size < this.groups.length && size < STORAGE_BATCH; size++) {
+        events += this.groups[size].count;
+        bytes += this.groups[size].bytes;
+        if (events > OUTBOX_GROUP_EVENTS || bytes > OUTBOX_GROUP_BYTES) break;
+      }
+      const groups = this.groups.slice(0, size);
+      try {
+        const items: PendingEvent[] = [];
+        for (const group of groups) {
+          items.push(...(group.items ?? JSON.parse(await this.storage.get<string>(group.key) ?? '[]')));
+        }
+        if (failures < 4) {
+          await storeEvents(items, this.env);
+        } else {
+          await this.storeIndividually(items);
+        }
+        await this.storage.delete(groups.map(group => group.key));
+        this.groups.splice(0, size);
+        this.bytes -= groups.reduce((total, group) => total + group.bytes, 0);
+        failures = 0;
+      } catch (error) {
+        failures++;
+        console.error(`Flushing ${groups.length} event groups failed (attempt ${failures}):`, error);
+        if (/no such (table|column|index)/i.test(String(error))) await ensureDatabase(this.env).catch(() => undefined);
+        await delay(Math.min(30000, 250 * 2 ** failures) * (0.5 + Math.random() / 2));
+      }
+    }
+  }
+
+  private async storeIndividually(items: PendingEvent[]): Promise<void> {
+    for (const item of items) {
+      try {
+        await storeEvents([item], this.env);
+      } catch (error) {
+        if (!/constraint|too big|malformed|mismatch/i.test(String(error))) throw error;
+        console.error(`Dropping event ${item.event.id} that the database cannot store:`, error);
+      }
+    }
+  }
+}
+
+class EventArchive {
+  private ready = false;
+
+  constructor(private readonly storage: DurableObjectStorage) { }
+
+  handle(action: string, body: any): unknown {
+    const sql = this.storage.sql;
+    if (!this.ready) {
+      this.storage.transactionSync(() => ARCHIVE_SCHEMA.forEach(statement => sql.exec(statement)));
+      this.ready = true;
+    }
+    switch (action) {
+      case 'append': return this.append(sql, body);
+      case 'query': return this.query(sql, body.filter, body.maxBytes);
+      case 'delete': return this.delete(sql, body);
+      case 'exists': return sql.exec('SELECT id FROM events WHERE id IN (SELECT value FROM json_each(?))', JSON.stringify(body)).toArray().map(row => row.id);
+      default: throw new Error(`Unknown archive action ${action}`);
+    }
+  }
+
+  private append(sql: SqlStorage, rows: EventRow[]): { bytes: number } {
+    this.storage.transactionSync(() => {
+      for (const row of rows) {
+        const inserted = sql.exec(
+          'INSERT OR IGNORE INTO events (id, pubkey, created_at, kind, tags, content, sig) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          row.id, row.pubkey, row.created_at, row.kind, row.tags, row.content, row.sig
+        );
+        if (inserted.rowsWritten === 0) continue;
+        sql.exec(
+          `INSERT OR IGNORE INTO event_tags_cache_multi (event_id, pubkey, kind, created_at, tag_type, tag_value)
+          SELECT ?, ?, ?, ?, value->>0, value->>1 FROM json_each(?)
+          WHERE value->>0 IN ('p', 'e', 'a', 't', 'd', 'r', 'L', 's', 'u') AND LENGTH(value->>1) <= 1024`,
+          row.id, row.pubkey, row.kind, row.created_at, row.tags
+        );
+        sql.exec(
+          `INSERT INTO tags (event_id, tag_name, tag_value) SELECT ?, value->>0, value->>1 FROM json_each(?)
+          WHERE LENGTH(value->>0) = 1 AND value->>0 NOT IN ('p', 'e', 'a', 't', 'd', 'r', 'L', 's', 'u') AND LENGTH(value->>1) <= 1024`,
+          row.id, row.tags
+        );
+      }
+    });
+    return { bytes: sql.databaseSize };
+  }
+
+  private query(sql: SqlStorage, filter: QueryFilter, maxBytes: number): unknown[] {
+    const query = buildQuery(filter, maxBytes);
+    return sql.exec(query.sql, ...query.params).toArray();
+  }
+
+  private delete(sql: SqlStorage, targets: Array<[string, string]>): { deleted: number } {
+    return this.storage.transactionSync(() => {
+      const ids = JSON.stringify(sql.exec(
+        'SELECT e.id AS id FROM json_each(?) t CROSS JOIN events e WHERE e.id = t.value->>0 AND e.pubkey = t.value->>1',
+        JSON.stringify(targets)
+      ).toArray().map(row => row.id));
+      for (const [table, column] of [['tags', 'event_id'], ['event_tags_cache_multi', 'event_id'], ['events', 'id']]) {
+        sql.exec(`DELETE FROM ${table} WHERE ${column} IN (SELECT value FROM json_each(?))`, ids);
+      }
+      return { deleted: JSON.parse(ids).length };
+    });
+  }
+}
+
+const REJECTIONS: Record<Exclude<SaveStatus, 'new'>, [boolean, string]> = {
+  duplicate: [true, 'duplicate: already have this event'],
+  deleted: [false, 'blocked: this event was deleted by its author'],
+  superseded: [false, 'duplicate: a newer version of this event already exists'],
+  repeated: [false, 'duplicate: content already exists']
+};
 
 export class RelayWebSocket implements DurableObject {
-  private sessions: Map<string, WebSocketSession>;
-  private env: Env;
-  private state: DurableObjectState;
-  private region: string;
-  private doId: string;
-  private doName: string;
-  private processedEvents: Map<string, number> = new Map(); // eventId -> timestamp
+  private readonly sessions = new Map<WebSocket, WebSocketSession>();
+  private readonly connectionsByIp = new Map<string, number>();
+  private readonly messageLimiters = new Map<string, RateLimiter>();
+  private readonly pubkeyLimiters = new Map<string, RateLimiter>();
+  private readonly payments = new Map<string, { paid: boolean; expires: number }>();
+  private readonly accepting = new Map<string, Promise<[boolean, string]>>();
+  private readonly live = new LiveIndex();
+  private readonly recents = new RecentEvents();
+  private readonly queries: QueryService;
+  private readonly outbox: Outbox;
+  private readonly archive: EventArchive;
+  private readonly eventChecks: Batcher<PendingEvent, SaveStatus>;
+  private readonly paymentChecks: Batcher<string, boolean>;
+  private readonly links = new Map<string, PeerLink>();
+  private readonly children = new Set<string>();
+  private readonly unsaved = new Set<LiveSubscription>();
+  private filterValues = 0;
+  private saveTimer = false;
+  private name = '';
+  private announced = false;
+  private announcing: Promise<void> | null = null;
 
-  // Query cache for REQ messages
-  private queryCache: Map<string, CacheEntry> = new Map();
-  private readonly QUERY_CACHE_TTL = 60000;
-  private readonly MAX_CACHE_SIZE = 100;
-
-  // Query cache index for efficient invalidation (kind:X, author:Y, etc.)
-  private queryCacheIndex: Map<string, Set<string>> = new Map();
-
-  // Active queries for deduplication (prevent duplicate work)
-  private activeQueries: Map<string, Promise<QueryResult>> = new Map();
-
-  // Payment status cache
-  private paymentCache: Map<string, PaymentCacheEntry> = new Map();
-  private readonly PAYMENT_CACHE_TTL = 60000;
-
-  // Alarm and cleanup configuration
-  private readonly IDLE_TIMEOUT = 5 * 60 * 1000; // 5 minutes
-  private lastActivityTime: number = Date.now();
-
-  // Define allowed endpoints
-  private static readonly ALLOWED_ENDPOINTS = [
-    'relay-WNAM-primary',  // Western North America
-    'relay-ENAM-primary',  // Eastern North America
-    'relay-WEUR-primary',  // Western Europe
-    'relay-EEUR-primary',  // Eastern Europe
-    'relay-APAC-primary',  // Asia-Pacific
-    'relay-OC-primary',    // Oceania
-    'relay-SAM-primary',   // South America (redirects to enam)
-    'relay-AFR-primary',   // Africa (redirects to weur)
-    'relay-ME-primary'     // Middle East (redirects to eeur)
-  ];
-
-  // Map endpoints to their proper location hints
-  private static readonly ENDPOINT_HINTS: Record<string, string> = {
-    'relay-WNAM-primary': 'wnam',
-    'relay-ENAM-primary': 'enam',
-    'relay-WEUR-primary': 'weur',
-    'relay-EEUR-primary': 'eeur',
-    'relay-APAC-primary': 'apac',
-    'relay-OC-primary': 'oc',
-    'relay-SAM-primary': 'enam',  // SAM redirects to ENAM
-    'relay-AFR-primary': 'weur',   // AFR redirects to WEUR
-    'relay-ME-primary': 'eeur'     // ME redirects to EEUR
-  };
-
-  constructor(state: DurableObjectState, env: Env) {
-    this.state = state;
-    this.sessions = new Map();
-    this.env = env;
-    this.doId = crypto.randomUUID();
-    this.region = 'unknown';
-    this.doName = 'unknown';
-    this.processedEvents = new Map();
-    this.queryCache = new Map();
-    this.queryCacheIndex = new Map();
-    this.activeQueries = new Map();
-    this.paymentCache = new Map();
-    this.lastActivityTime = Date.now();
-  }
-
-  // Alarm handler - called when scheduled alarm fires
-  async alarm(): Promise<void> {
-    console.log(`Alarm triggered for DO ${this.doName}`);
-
-    const now = Date.now();
-    const idleTime = now - this.lastActivityTime;
-
-    // Get active WebSocket count
-    const activeWebSockets = this.state.getWebSockets();
-    const activeCount = activeWebSockets.length;
-
-    console.log(`DO ${this.doName} - Active WebSockets: ${activeCount}, Idle time: ${idleTime}ms`);
-
-    // If no active connections, clean up and don't reschedule
-    if (activeCount === 0) {
-      console.log(`Cleaning up DO ${this.doName} - no active connections`);
-      await this.cleanup();
-      // Don't set another alarm - let the DO be evicted
-      return;
-    }
-
-    // If still active, schedule next cleanup check
-    const nextAlarm = now + this.IDLE_TIMEOUT;
-    await this.state.storage.setAlarm(nextAlarm);
-    console.log(`Next alarm scheduled for DO ${this.doName} in ${this.IDLE_TIMEOUT}ms`);
-  }
-
-  // Cleanup method to clear caches and sessions
-  private async cleanup(): Promise<void> {
-    console.log(`Running cleanup for DO ${this.doName}`);
-
-    // Clear in-memory caches
-    this.queryCache.clear();
-    this.queryCacheIndex.clear();
-    this.activeQueries.clear();
-    this.paymentCache.clear();
-    this.processedEvents.clear();
-
-    // Clear sessions
-    this.sessions.clear();
-
-    // Clean up orphaned subscription storage data
-    await this.cleanupOrphanedSubscriptions();
-
-    console.log(`Cleanup complete for DO ${this.doName}`);
-  }
-
-  // Remove orphaned subscription data from storage
-  private async cleanupOrphanedSubscriptions(): Promise<void> {
-    try {
-      // Get all keys from storage
-      const allKeys = await this.state.storage.list();
-
-      // Get current active WebSocket sessions
-      const activeWebSockets = this.state.getWebSockets();
-      const activeSessionIds = new Set<string>();
-
-      for (const ws of activeWebSockets) {
-        const attachment = ws.deserializeAttachment() as SessionAttachment | null;
-        if (attachment) {
-          activeSessionIds.add(attachment.sessionId);
-        }
-      }
-
-      // Find and delete orphaned subscription keys
-      const keysToDelete: string[] = [];
-      for (const [key] of allKeys) {
-        if (key.startsWith('subs:')) {
-          const sessionId = key.substring(5);
-          if (!activeSessionIds.has(sessionId)) {
-            keysToDelete.push(key);
-          }
-        }
-      }
-
-      if (keysToDelete.length > 0) {
-        await this.state.storage.delete(keysToDelete);
-        console.log(`Cleaned up ${keysToDelete.length} orphaned subscription entries`);
-      }
-    } catch (error) {
-      console.error('Error cleaning up orphaned subscriptions:', error);
-    }
-  }
-
-  // Schedule alarm if one doesn't exist
-  private async scheduleAlarmIfNeeded(): Promise<void> {
-    const existingAlarm = await this.state.storage.getAlarm();
-
-    // Only schedule if no alarm exists
-    if (existingAlarm === null) {
-      const alarmTime = Date.now() + this.IDLE_TIMEOUT;
-      await this.state.storage.setAlarm(alarmTime);
-      console.log(`Scheduled first alarm for DO ${this.doName}`);
-    }
-  }
-
-  // Storage helper methods for subscriptions
-  private async saveSubscriptions(sessionId: string, subscriptions: Map<string, NostrFilter[]>): Promise<void> {
-    const key = `subs:${sessionId}`;
-    const data = Array.from(subscriptions.entries());
-    await this.state.storage.put(key, data);
-  }
-
-  private async loadSubscriptions(sessionId: string): Promise<Map<string, NostrFilter[]>> {
-    const key = `subs:${sessionId}`;
-    const data = await this.state.storage.get<[string, NostrFilter[]][]>(key);
-    return new Map(data || []);
-  }
-
-  private async deleteSubscriptions(sessionId: string): Promise<void> {
-    const key = `subs:${sessionId}`;
-    await this.state.storage.delete(key);
-  }
-
-  // Payment cache methods
-  private async getCachedPaymentStatus(pubkey: string): Promise<boolean | null> {
-    const cached = this.paymentCache.get(pubkey);
-    if (cached && Date.now() - cached.timestamp < this.PAYMENT_CACHE_TTL) {
-      return cached.hasPaid;
-    }
-    // Remove expired entry
-    if (cached) {
-      this.paymentCache.delete(pubkey);
-    }
-    return null;
-  }
-
-  private setCachedPaymentStatus(pubkey: string, hasPaid: boolean): void {
-    this.paymentCache.set(pubkey, {
-      hasPaid,
-      timestamp: Date.now()
+  constructor(private readonly state: DurableObjectState, private readonly env: Env) {
+    this.queries = new QueryService(env, this.recents);
+    this.outbox = new Outbox(state.storage, env);
+    this.archive = new EventArchive(state.storage);
+    this.eventChecks = new Batcher(2, 100, 5000, async items => {
+      const statuses = await checkEvents(items, env);
+      return items.map(item => statuses.get(item.event.id) ?? 'new');
     });
+    this.paymentChecks = new Batcher(1, 500, 5000, async pubkeys => {
+      const paid = await hasPaidForRelay(pubkeys, env);
+      return pubkeys.map(pubkey => paid.has(pubkey));
+    });
+    state.blockConcurrencyWhile(() => this.restore());
+  }
 
-    // Clean up old payment cache entries if too large
-    if (this.paymentCache.size > 1000) {
-      const sortedEntries = Array.from(this.paymentCache.entries())
-        .sort((a, b) => a[1].timestamp - b[1].timestamp);
-
-      // Remove oldest 20%
-      const toRemove = Math.floor(this.paymentCache.size * 0.2);
-      for (let i = 0; i < toRemove; i++) {
-        this.paymentCache.delete(sortedEntries[i][0]);
+  private async restore(): Promise<void> {
+    const sessions = new Map<string, WebSocketSession>();
+    for (const webSocket of this.state.getWebSockets()) {
+      const attachment = webSocket.deserializeAttachment() as SessionAttachment | null;
+      if (!attachment?.id || !attachment.pubkeys) {
+        webSocket.close(1012, 'Service restart');
+        continue;
       }
+      sessions.set(attachment.id, this.openSession(webSocket, attachment));
     }
-  }
+    this.announced = sessions.size > 0;
 
-  // Helper to generate global cache key
-  private async generateGlobalCacheKey(filters: NostrFilter[], bookmark: string): Promise<string> {
-    const cacheData = JSON.stringify({ filters, bookmark });
-    const buffer = new TextEncoder().encode(cacheData);
-    const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-    return `https://nosflare-query-cache/${hashHex}`;
-  }
+    const storage = this.state.storage;
+    this.name = await storage.get<string>('name') ?? '';
+    for (const key of (await storage.list({ prefix: 'child:' })).keys()) this.children.add(key.slice(6));
 
-  // Query cache methods with deduplication and global caching
-  private async getCachedOrQuery(filters: NostrFilter[], bookmark: string): Promise<QueryResult> {
-    // Create cache key from filters and bookmark
-    const cacheKey = JSON.stringify({ filters, bookmark });
-
-    // Check if identical query is in flight (deduplication)
-    if (this.activeQueries.has(cacheKey)) {
-      console.log('Returning in-flight query result (deduplication)');
-      return await this.activeQueries.get(cacheKey)!;
-    }
-
-    // Check Cloudflare global cache first
-    try {
-      const globalCache = caches.default;
-      const globalCacheKey = await this.generateGlobalCacheKey(filters, bookmark);
-      const globalCached = await globalCache.match(globalCacheKey);
-
-      if (globalCached) {
-        // Check if the cached response has expired (max-age not enforced by Cache API internally)
-        const cachedDate = globalCached.headers.get('X-Cache-Time');
-        if (cachedDate && Date.now() - parseInt(cachedDate) > 300000) {
-          console.log('Global cache entry expired, deleting');
-          await globalCache.delete(globalCacheKey);
+    const orphans = Array.from((await storage.list({ prefix: 'subs:' })).keys());
+    for (let startAfter: string | undefined; ;) {
+      const page: Map<string, QueryFilter[]> = await storage.list<QueryFilter[]>({ prefix: 'sub:', limit: 100, startAfter });
+      for (const [key, filters] of page) {
+        startAfter = key;
+        const session = sessions.get(key.slice(4, 40));
+        if (session) {
+          this.subscribe(session, key.slice(41), filters);
         } else {
-          console.log('Returning globally cached query result');
-          const result = await globalCached.json() as QueryResult;
-
-          // Also update local cache for faster subsequent access
-          this.queryCache.set(cacheKey, {
-            result,
-            timestamp: Date.now(),
-            accessCount: 1,
-            lastAccessed: Date.now()
-          });
-          this.addToCacheIndex(cacheKey, filters);
-
-          return result;
+          orphans.push(key);
         }
       }
-    } catch (error) {
-      console.error('Error checking global cache:', error);
-      // Continue to local cache/query if global cache fails
+      if (page.size < 100) break;
     }
-
-    // Check local cache
-    const cached = this.queryCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < this.QUERY_CACHE_TTL) {
-      console.log('Returning locally cached query result');
-      // Update access tracking
-      cached.accessCount++;
-      cached.lastAccessed = Date.now();
-      return cached.result;
-    }
-
-    // Execute query and track as active
-    const queryPromise = queryEvents(filters, bookmark, this.env);
-    this.activeQueries.set(cacheKey, queryPromise);
-
-    try {
-      const result = await queryPromise;
-
-      // Cache the result locally
-      this.queryCache.set(cacheKey, {
-        result,
-        timestamp: Date.now(),
-        accessCount: 1,
-        lastAccessed: Date.now()
-      });
-
-      // Index this cache entry for efficient invalidation
-      this.addToCacheIndex(cacheKey, filters);
-
-      // Clean up old cache entries if cache is too large
-      if (this.queryCache.size > this.MAX_CACHE_SIZE) {
-        this.cleanupQueryCache();
-      }
-
-      // Store in Cloudflare global cache
-      try {
-        const globalCache = caches.default;
-        const globalCacheKey = await this.generateGlobalCacheKey(filters, bookmark);
-        const response = new Response(JSON.stringify(result), {
-          headers: {
-            'Content-Type': 'application/json',
-            'Cache-Control': 'public, max-age=300',
-            'X-Cache-Time': Date.now().toString()
-          }
-        });
-        await globalCache.put(globalCacheKey, response);
-        console.log('Stored query result in global cache');
-      } catch (error) {
-        console.error('Error storing in global cache:', error);
-        // Continue even if global cache storage fails
-      }
-
-      return result;
-    } finally {
-      // Remove from active queries
-      this.activeQueries.delete(cacheKey);
-    }
+    await this.deleteKeys(orphans);
+    await this.outbox.restore(({ event, hash }) => this.recents.add(StoredEvent.from(event), true, hash));
   }
 
-  private cleanupQueryCache(): void {
-    // Remove expired entries first
-    const now = Date.now();
-    for (const [key, entry] of this.queryCache.entries()) {
-      if (now - entry.timestamp > this.QUERY_CACHE_TTL) {
-        this.queryCache.delete(key);
-        this.removeFromCacheIndex(key);
-      }
-    }
-
-    // If still too large, use frequency-weighted eviction
-    if (this.queryCache.size > this.MAX_CACHE_SIZE) {
-      const entries = Array.from(this.queryCache.entries());
-      const scoredEntries = entries.map(([key, entry]) => {
-        const recencyScore = (now - entry.lastAccessed) / 1000;
-        const frequencyScore = entry.accessCount * 10;
-        const evictionScore = frequencyScore - (recencyScore / 60);
-
-        return { key, score: evictionScore };
-      });
-
-      // Sort by score (ascending) to evict lowest-scoring entries
-      scoredEntries.sort((a, b) => a.score - b.score);
-
-      // Remove lowest 20% scoring entries
-      const toRemove = Math.floor(this.MAX_CACHE_SIZE * 0.2);
-      for (let i = 0; i < toRemove; i++) {
-        const key = scoredEntries[i].key;
-        this.queryCache.delete(key);
-        this.removeFromCacheIndex(key);
-      }
-
-      console.log(`Evicted ${toRemove} low-scoring cache entries (LFU)`);
-    }
-  }
-
-  // Add cache entry to index for efficient invalidation
-  private addToCacheIndex(cacheKey: string, filters: NostrFilter[]): void {
-    for (const filter of filters) {
-      // Index by kinds
-      if (filter.kinds) {
-        for (const kind of filter.kinds) {
-          const indexKey = `kind:${kind}`;
-          if (!this.queryCacheIndex.has(indexKey)) {
-            this.queryCacheIndex.set(indexKey, new Set());
-          }
-          this.queryCacheIndex.get(indexKey)!.add(cacheKey);
-        }
-      }
-
-      // Index by authors
-      if (filter.authors) {
-        for (const author of filter.authors) {
-          const indexKey = `author:${author}`;
-          if (!this.queryCacheIndex.has(indexKey)) {
-            this.queryCacheIndex.set(indexKey, new Set());
-          }
-          this.queryCacheIndex.get(indexKey)!.add(cacheKey);
-        }
-      }
-
-      // Index by tag filters (#p, #e, #a, etc.)
-      for (const [key, values] of Object.entries(filter)) {
-        if (key.startsWith('#') && Array.isArray(values)) {
-          const tagName = key.substring(1);
-          for (const value of values) {
-            const indexKey = `tag:${tagName}:${value}`;
-            if (!this.queryCacheIndex.has(indexKey)) {
-              this.queryCacheIndex.set(indexKey, new Set());
-            }
-            this.queryCacheIndex.get(indexKey)!.add(cacheKey);
-          }
-        }
-      }
-    }
-  }
-
-  // Remove cache entry from index
-  private removeFromCacheIndex(cacheKey: string): void {
-    // Remove this cache key from all index entries
-    for (const [indexKey, cacheKeys] of this.queryCacheIndex.entries()) {
-      cacheKeys.delete(cacheKey);
-      // Clean up empty index entries
-      if (cacheKeys.size === 0) {
-        this.queryCacheIndex.delete(indexKey);
-      }
-    }
-  }
-
-  private invalidateRelevantCaches(event: NostrEvent): void {
-    // Optimized cache invalidation using index (for local cache only)
-    const keysToInvalidate = new Set<string>();
-
-    // O(1) lookup by kind
-    const kindKey = `kind:${event.kind}`;
-    if (this.queryCacheIndex.has(kindKey)) {
-      for (const cacheKey of this.queryCacheIndex.get(kindKey)!) {
-        keysToInvalidate.add(cacheKey);
-      }
-    }
-
-    // O(1) lookup by author
-    const authorKey = `author:${event.pubkey}`;
-    if (this.queryCacheIndex.has(authorKey)) {
-      for (const cacheKey of this.queryCacheIndex.get(authorKey)!) {
-        keysToInvalidate.add(cacheKey);
-      }
-    }
-
-    // O(1) lookup by tags (p, e, a, etc.)
-    for (const tag of event.tags) {
-      if (tag.length >= 2) {
-        const tagKey = `tag:${tag[0]}:${tag[1]}`;
-        if (this.queryCacheIndex.has(tagKey)) {
-          for (const cacheKey of this.queryCacheIndex.get(tagKey)!) {
-            keysToInvalidate.add(cacheKey);
-          }
-        }
-      }
-    }
-
-    // Invalidate collected keys from local cache
-    for (const key of keysToInvalidate) {
-      this.queryCache.delete(key);
-      this.removeFromCacheIndex(key);
-    }
-
-    if (keysToInvalidate.size > 0) {
-      console.log(`Invalidated ${keysToInvalidate.size} local cache entries for event ${event.id} (kind:${event.kind}, author:${event.pubkey.substring(0, 8)}...)`);
-    }
+  async alarm(): Promise<void> {
+    await this.outbox.wake();
   }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-
-    // Extract and set DO name from URL if provided
-    const urlDoName = url.searchParams.get('doName');
-    if (urlDoName && urlDoName !== 'unknown' && RelayWebSocket.ALLOWED_ENDPOINTS.includes(urlDoName)) {
-      this.doName = urlDoName;
+    const [, scope, action] = url.pathname.split('/');
+    switch (scope) {
+      case 'connect':
+        return this.openConnection(request, url);
+      case 'peer':
+        return this.handlePeer(action, await request.json());
+      case 'archive':
+        try {
+          return Response.json(this.archive.handle(action, await request.json()));
+        } catch (error) {
+          console.error(`Archive ${action} failed:`, error);
+          return new Response(null, { status: /sql is not|SQL is not enabled|not configured/i.test(String(error)) ? 501 : 500 });
+        }
+      default:
+        return new Response('Not found', { status: 404 });
     }
+  }
 
-    // DO-to-DO broadcast endpoint
-    if (url.pathname === '/do-broadcast') {
-      return await this.handleDOBroadcast(request);
-    }
-
-    // Handle WebSocket upgrade
-    const upgradeHeader = request.headers.get('Upgrade');
-    if (!upgradeHeader || upgradeHeader !== 'websocket') {
+  private openConnection(request: Request, url: URL): Response {
+    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
       return new Response('Expected Upgrade: websocket', { status: 426 });
     }
-
-    // Extract region info and DO name
-    this.region = url.searchParams.get('region') || this.region || 'unknown';
-    const colo = url.searchParams.get('colo') || 'default';
-
-    console.log(`WebSocket connection to DO: ${this.doName} (region: ${this.region}, colo: ${colo})`);
-
-    const webSocketPair = new WebSocketPair();
-    const [client, server] = Object.values(webSocketPair);
-
-    // Create session data
-    const sessionId = crypto.randomUUID();
-    const host = request.headers.get('host') || url.host;
-
-    // Create session object with NIP-42 auth state
-    const session: WebSocketSession = {
-      id: sessionId,
-      webSocket: server,
-      subscriptions: new Map(),
-      pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity),
-      reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
-      bookmark: 'first-unconstrained',
-      host,
-      challenge: AUTH_REQUIRED ? this.generateAuthChallenge() : undefined,
-      authenticatedPubkeys: new Set()
-    };
-    this.sessions.set(sessionId, session);
-
-    // Serialize minimal attachment to the WebSocket
-    const attachment: SessionAttachment = {
-      sessionId,
-      bookmark: session.bookmark,
-      host,
-      doName: this.doName,
-      // NIP-42: Persist auth state for hibernation survival
-      authenticatedPubkeys: [],
-      challenge: session.challenge
-    };
-    server.serializeAttachment(attachment);
-
-    // Use hibernatable WebSocket accept
-    this.state.acceptWebSocket(server);
-
-    // NIP-42: Send AUTH challenge immediately if required
-    if (AUTH_REQUIRED && session.challenge) {
-      this.sendAuth(server, session.challenge);
+    if (this.sessions.size >= MAX_CONNECTIONS_PER_SHARD || this.filterValues >= MAX_FILTER_VALUES_PER_SHARD) {
+      return new Response('Shard is full', { status: 503 });
+    }
+    const ip = this.normalizeIp(request.headers.get('CF-Connecting-IP') ?? '');
+    if (ip && (this.connectionsByIp.get(ip) ?? 0) >= MAX_CONNECTIONS_PER_IP) {
+      return new Response('Too many connections', { status: 429 });
     }
 
-    // Update activity time and schedule alarm
-    this.lastActivityTime = Date.now();
-    await this.scheduleAlarmIfNeeded();
+    const name = url.searchParams.get('name') ?? '';
+    if (this.name !== name) {
+      this.name = name;
+      void this.state.storage.put('name', name);
+    }
 
-    console.log(`New WebSocket session: ${sessionId} on DO ${this.doName}`);
-
-    return new Response(null, {
-      status: 101,
-      webSocket: client,
+    const [client, server] = Object.values(new WebSocketPair());
+    const session = this.openSession(server, {
+      id: crypto.randomUUID(),
+      ip,
+      host: url.searchParams.get('host') ?? '',
+      challenge: AUTH_REQUIRED ? this.createChallenge() : undefined,
+      pubkeys: []
     });
+    this.state.acceptWebSocket(server);
+    this.saveSession(session);
+    if (session.challenge) this.send(server, ['AUTH', session.challenge]);
+    if (!this.announced) this.announce();
+    ensureDatabase(this.env).catch(error => console.error('Database initialization failed:', error));
+    return new Response(null, { status: 101, webSocket: client });
   }
 
   // WebSocket Hibernation API handler methods
-  async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
-    // Track activity
-    this.lastActivityTime = Date.now();
+  async webSocketMessage(webSocket: WebSocket, message: ArrayBuffer | string): Promise<void> {
+    const session = this.findSession(webSocket);
+    if (!session) return webSocket.close(1011, 'Session not found');
 
-    const attachment = ws.deserializeAttachment() as SessionAttachment | null;
-    if (!attachment) {
-      console.error('No session attachment found');
-      ws.close(1011, 'Session not found');
-      return;
+    if (!this.takeToken(this.messageLimiters, session.ip || session.id, MESSAGE_RATE_LIMIT)) {
+      if (session.violations % 20 === 0) this.notice(session, 'rate-limited: too many messages');
+      return this.recordViolation(session);
+    }
+    const size = typeof message === 'string' ? encoder.encode(message).byteLength : message.byteLength;
+    if (size > LIMITS.messageLength) {
+      this.notice(session, `invalid: message is too large (max ${LIMITS.messageLength} bytes)`);
+      return this.recordViolation(session);
     }
 
-    // Get or recreate session
-    let session = this.sessions.get(attachment.sessionId);
-    if (!session) {
-      // Restore DO name from attachment
-      if (attachment.doName && this.doName === 'unknown') {
-        this.doName = attachment.doName;
-      }
-      // Load subscriptions from storage
-      const subscriptions = await this.loadSubscriptions(attachment.sessionId);
-
-      // Recreate session from attachment (after hibernation)
-      // NIP-42: Restore auth state from attachment - auth persists for connection lifetime per spec
-      const restoredPubkeys = new Set(attachment.authenticatedPubkeys || []);
-      const isAuthenticated = restoredPubkeys.size > 0;
-
-      session = {
-        id: attachment.sessionId,
-        webSocket: ws,
-        subscriptions,
-        pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity),
-        reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
-        bookmark: attachment.bookmark,
-        host: attachment.host,
-        // NIP-42: Restore challenge from attachment, or generate new one if not present
-        challenge: attachment.challenge || (AUTH_REQUIRED ? this.generateAuthChallenge() : undefined),
-        authenticatedPubkeys: restoredPubkeys,
-        // Restore payment status from attachment (survives hibernation)
-        hasPaid: attachment.hasPaid
-      };
-      this.sessions.set(attachment.sessionId, session);
-
-      // Only send AUTH challenge after hibernation if client is NOT already authenticated
-      if (AUTH_REQUIRED && !isAuthenticated && session.challenge) {
-        this.sendAuth(ws, session.challenge);
-      }
-    }
-
+    let data: unknown;
     try {
-      let parsedMessage: any;
+      data = JSON.parse(typeof message === 'string' ? message : new TextDecoder().decode(message));
+    } catch {
+      this.notice(session, 'invalid: message is not valid JSON');
+      return this.recordViolation(session);
+    }
+    if (!Array.isArray(data)) {
+      this.notice(session, 'invalid: message must be a JSON array');
+      return this.recordViolation(session);
+    }
 
-      if (typeof message === 'string') {
-        parsedMessage = JSON.parse(message);
-      } else {
-        const decoder = new TextDecoder();
-        const text = decoder.decode(message);
-        parsedMessage = JSON.parse(text);
+    switch (data[0]) {
+      case 'EVENT':
+        return this.handleEvent(session, data[1], size);
+      case 'REQ':
+        return this.handleReq(session, data[1], data.slice(2));
+      case 'CLOSE':
+        this.unsubscribe(session, String(data[1]));
+        return;
+      case 'AUTH': {
+        const authentication = this.handleAuth(session, data[1]);
+        session.authenticating = authentication;
+        await authentication;
+        if (session.authenticating === authentication) session.authenticating = undefined;
+        return;
       }
+      case 'COUNT':
+        return this.send(session.webSocket, ['CLOSED', String(data[1]).slice(0, LIMITS.subscriptionIdLength), 'unsupported: COUNT is not supported']);
+      default:
+        this.notice(session, 'invalid: unknown message type');
+        return this.recordViolation(session);
+    }
+  }
 
-      await this.handleMessage(session, parsedMessage);
+  async webSocketClose(webSocket: WebSocket, code: number): Promise<void> {
+    await this.closeSession(webSocket);
+    try {
+      const reserved = code < 1000 || code > 4999 || (code >= 1004 && code <= 1006) || (code > 1014 && code < 3000);
+      webSocket.close(reserved ? 1000 : code);
+    } catch { }
+  }
 
-      // Update attachment with latest session state (including NIP-42 auth)
-      const updatedAttachment: SessionAttachment = {
-        sessionId: session.id,
-        bookmark: session.bookmark,
-        host: session.host,
-        doName: this.doName,
-        hasPaid: session.hasPaid,
-        authenticatedPubkeys: Array.from(session.authenticatedPubkeys),
-        challenge: session.challenge
-      };
-      ws.serializeAttachment(updatedAttachment);
+  async webSocketError(webSocket: WebSocket): Promise<void> {
+    await this.closeSession(webSocket);
+  }
 
+  private async handleEvent(session: WebSocketSession, value: unknown, size: number): Promise<void> {
+    const event = parseEvent(value);
+    if (typeof event === 'string') {
+      const id = (value as NostrEvent | undefined)?.id;
+      this.send(session.webSocket, ['OK', typeof id === 'string' ? id.slice(0, 64) : '', false, event]);
+      return this.recordViolation(session);
+    }
+    if (session.authenticating) await session.authenticating;
+    const pending = this.accepting.get(event.id);
+    const result = pending ? await pending : await this.acceptEvent(session, event, size);
+    const [accepted, reason] = pending && result[0] ? REJECTIONS.duplicate : result;
+    this.send(session.webSocket, ['OK', event.id, accepted, reason]);
+  }
+
+  private async acceptEvent(session: WebSocketSession, event: NostrEvent, size: number): Promise<[boolean, string]> {
+    const refusal = this.checkPolicy(session, event);
+    if (refusal) return [false, refusal];
+    const recent = this.recents.status(event);
+    if (recent !== 'new') return REJECTIONS[recent];
+    try {
+      if (!(await this.hasPublishingRights(session, event))) {
+        return [false, `blocked: payment required. Visit https://${session.host} to pay for relay access.`];
+      }
+      if (!(await verifyEvent(event))) {
+        this.recordViolation(session);
+        return [false, 'invalid: event id or signature is incorrect'];
+      }
+      if (!excludedRateLimitKinds.has(event.kind) && !this.takeToken(this.pubkeyLimiters, event.pubkey, PUBKEY_RATE_LIMIT)) {
+        return [false, 'rate-limited: slow down there chief'];
+      }
+      const pending = this.accepting.get(event.id);
+      if (pending) return (await pending)[0] ? REJECTIONS.duplicate : pending;
+      const publication = this.publishEvent(event, size).finally(() => this.accepting.delete(event.id));
+      this.accepting.set(event.id, publication);
+      return await publication;
     } catch (error) {
-      console.error('Error handling message:', error);
-      if (error instanceof SyntaxError) {
-        this.sendError(ws, 'Invalid JSON format');
-      } else {
-        this.sendError(ws, 'Failed to process message');
+      if (error instanceof RelayBusyError) return [false, 'error: relay is busy, try again shortly'];
+      console.error(`Publishing event ${event.id} failed:`, error);
+      return [false, 'error: could not process the event, try again shortly'];
+    }
+  }
+
+  private checkPolicy(session: WebSocketSession, event: NostrEvent): string | null {
+    const now = unixTime();
+    const giftWrap = event.kind === 1059;
+    if (event.kind === 22242) return 'invalid: kind 22242 events are for authentication only';
+    if (AUTH_REQUIRED) {
+      if (session.authenticatedPubkeys.size === 0) return 'auth-required: authenticate to publish events';
+      if (!giftWrap && !session.authenticatedPubkeys.has(event.pubkey)) return 'restricted: event pubkey does not match authenticated pubkey';
+    }
+    if (event.tags.some(tag => tag[0] === '-') && !session.authenticatedPubkeys.has(event.pubkey)) {
+      if (!session.challenge) {
+        session.challenge = this.createChallenge();
+        this.saveSession(session);
+        this.send(session.webSocket, ['AUTH', session.challenge]);
+      }
+      return 'auth-required: this event may only be published by its author';
+    }
+    if (event.created_at > now + LIMITS.futureSeconds) return 'invalid: created_at is too far in the future';
+    const expiration = getExpiration(event.tags);
+    if (expiration !== null && expiration <= now) return 'invalid: event has expired';
+    if (!giftWrap && !isPubkeyAllowed(event.pubkey)) return 'blocked: pubkey not allowed';
+    if (!isEventKindAllowed(event.kind)) return `blocked: event kind ${event.kind} not allowed`;
+    const tag = event.tags.find(([name]) => name !== undefined && !isTagAllowed(name));
+    if (tag) return `blocked: tag '${tag[0].slice(0, 64)}' not allowed`;
+    if (containsBlockedContent(event)) return 'blocked: content contains blocked phrases';
+    if (countLeadingZeroBits(event.id) < LIMITS.powDifficulty) return `pow: difficulty ${LIMITS.powDifficulty} is required`;
+    return null;
+  }
+
+  private async hasPublishingRights(session: WebSocketSession, event: NostrEvent): Promise<boolean> {
+    if (!PAY_TO_RELAY_ENABLED) return true;
+    if (event.kind !== 1059) return this.hasPaid([event.pubkey]);
+    const recipients = event.tags.filter(tag => tag[0] === 'p' && /^[0-9a-f]{64}$/.test(tag[1] ?? '')).map(tag => tag[1]);
+    return this.hasPaid([...session.authenticatedPubkeys, ...recipients.slice(0, 10)]);
+  }
+
+  private async hasPaid(pubkeys: string[]): Promise<boolean> {
+    const now = Date.now();
+    const unknown: string[] = [];
+    for (const pubkey of pubkeys) {
+      const cached = this.payments.get(pubkey);
+      if (!cached || cached.expires <= now) {
+        unknown.push(pubkey);
+      } else if (cached.paid) {
+        return true;
       }
     }
+    const results = await Promise.all(unknown.map(pubkey => this.paymentChecks.run(pubkey)));
+    if (this.payments.size > 50000) this.payments.clear();
+    unknown.forEach((pubkey, i) => this.payments.set(pubkey, { paid: results[i], expires: now + (results[i] ? 600000 : 10000) }));
+    return results.includes(true);
   }
 
-  async webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): Promise<void> {
-    const attachment = ws.deserializeAttachment() as SessionAttachment | null;
-    if (attachment) {
-      console.log(`WebSocket closed: ${attachment.sessionId} on DO ${this.doName}`);
-      this.sessions.delete(attachment.sessionId);
+  private async publishEvent(event: NostrEvent, size: number): Promise<[boolean, string]> {
+    if (!(await hasValidNip05(event, this.env))) return [false, 'blocked: a valid NIP-05 identifier is required'];
 
-      // Clean up stored subscriptions
-      await this.deleteSubscriptions(attachment.sessionId);
-
-      // If no more active WebSockets, delete the alarm to allow DO eviction
-      const activeWebSockets = this.state.getWebSockets();
-      if (activeWebSockets.length === 0) {
-        await this.state.storage.deleteAlarm();
-        console.log(`Deleted alarm for DO ${this.doName} - no active connections remaining`);
-      }
+    const stored = StoredEvent.from(event);
+    if (isEphemeralKind(event.kind)) {
+      this.distribute(stored, event, this.name);
+      return [true, ''];
     }
+
+    const item: PendingEvent = { event, hash: await hashContent(event) };
+    const status = this.recents.status(event, item.hash);
+    if (status !== 'new') return REJECTIONS[status];
+    const known = await this.checkStored(item);
+    if (known !== 'new') return REJECTIONS[known];
+
+    await this.outbox.add(item, size);
+    this.distribute(stored, event, this.name, item.hash);
+    return [true, ''];
   }
 
-  async webSocketError(ws: WebSocket, error: any): Promise<void> {
-    const attachment = ws.deserializeAttachment() as SessionAttachment | null;
-    if (attachment) {
-      console.error(`WebSocket error for session ${attachment.sessionId}:`, error);
-      this.sessions.delete(attachment.sessionId);
-    }
-  }
-
-  private async handleDOBroadcast(request: Request): Promise<Response> {
+  private async checkStored(item: PendingEvent): Promise<SaveStatus> {
     try {
-      const data: DOBroadcastRequest = await request.json();
-      const { event, sourceDoId } = data;
-
-      // Prevent duplicate processing
-      if (this.processedEvents.has(event.id)) {
-        return new Response(JSON.stringify({ success: true, duplicate: true }));
-      }
-
-      this.processedEvents.set(event.id, Date.now());
-
-      console.log(`DO ${this.doName} received event ${event.id} from ${sourceDoId}`);
-
-      // Invalidate local query caches that match this event so stale results aren't served
-      this.invalidateRelevantCaches(event);
-
-      // Broadcast to local sessions
-      await this.broadcastToLocalSessions(event);
-
-      // Clean up old processed events periodically
-      const fiveMinutesAgo = Date.now() - 300000;
-      let cleaned = 0;
-      for (const [eventId, timestamp] of this.processedEvents) {
-        if (timestamp < fiveMinutesAgo) {
-          this.processedEvents.delete(eventId);
-          cleaned++;
-        }
-      }
-
-      return new Response(JSON.stringify({ success: true }));
+      const status = await this.eventChecks.run(item);
+      if (status !== 'new') return status;
+      const { id, created_at } = item.event;
+      const shards = this.queries.archives.filter(shard => created_at >= shard.min && created_at <= shard.max);
+      const archived = await Promise.all(shards.map(shard => callArchive<string[]>(shard.name, 'exists', [id], this.env)));
+      return archived.some(ids => ids.length > 0) ? 'duplicate' : 'new';
     } catch (error) {
-      console.error('Error handling DO broadcast:', error);
-      // @ts-ignore
-      return new Response(JSON.stringify({ success: false, error: error.message }), {
-        status: 500,
-        headers: { 'Content-Type': 'application/json' }
-      });
+      console.error('Checking stored events failed:', error);
+      return 'new';
     }
   }
 
-  private async handleMessage(session: WebSocketSession, message: any[]): Promise<void> {
-    if (!Array.isArray(message)) {
-      this.sendError(session.webSocket, 'Invalid message format: expected JSON array');
-      return;
+  private async handleReq(session: WebSocketSession, id: unknown, values: unknown[]): Promise<void> {
+    if (typeof id !== 'string' || id.length === 0 || id.length > LIMITS.subscriptionIdLength) {
+      return this.notice(session, `invalid: subscription ID must be a string of 1 to ${LIMITS.subscriptionIdLength} characters`);
+    }
+    const refuse = (reason: string) => {
+      this.unsubscribe(session, id);
+      this.send(session.webSocket, ['CLOSED', id, reason]);
+    };
+    if (session.authenticating) await session.authenticating;
+    if (AUTH_REQUIRED && session.authenticatedPubkeys.size === 0) return refuse('auth-required: authentication required to subscribe');
+    if (!session.reqRateLimiter.removeToken()) return refuse('rate-limited: slow down there chief');
+
+    const filters = parseFilters(values);
+    if (typeof filters === 'string') return refuse(filters);
+    const blocked = filters.flatMap(filter => filter.kinds?.filter(kind => !isEventKindAllowed(kind)) ?? []);
+    if (blocked.length > 0) return refuse(`blocked: kinds ${blocked.slice(0, 10).join(', ')} not allowed`);
+    if (AUTH_REQUIRED) {
+      for (const filter of filters) {
+        if (!filter.authors && filter.kinds?.every(kind => PROTECTED_READ_KINDS.has(kind)) && !filter.tags.some(([name]) => name === 'p')) {
+          filter.tags.push(['p', Array.from(session.authenticatedPubkeys).sort()]);
+        }
+      }
     }
 
-    const [type, ...args] = message;
+    this.unsubscribe(session, id);
+    const weight = filters.reduce((total, filter) => total + countFilterValues(filter), 0);
+    if (weight > LIMITS.filterValuesPerRequest) return refuse(`invalid: too many filter values (max ${LIMITS.filterValuesPerRequest})`);
+    if (session.subscriptions.size >= LIMITS.subscriptions) return refuse(`rate-limited: too many subscriptions (max ${LIMITS.subscriptions})`);
+    if (session.filterValues + weight > LIMITS.filterValuesPerSession) return refuse('rate-limited: too many filter values across subscriptions');
+
+    const subscription = this.subscribe(session, id, filters);
+    subscription.unsaved = JSON.stringify(filters);
+    subscription.sentWhileLoading = new Set();
+    this.unsaved.add(subscription);
+    this.scheduleSave();
 
     try {
-      switch (type) {
-        case 'EVENT':
-          await this.handleEvent(session, args[0]);
-          break;
-        case 'REQ':
-          await this.handleReq(session, message);
-          break;
-        case 'CLOSE':
-          await this.handleCloseSubscription(session, args[0]);
-          break;
-        case 'AUTH':
-          await this.handleAuth(session, args[0]);
-          break;
-        default:
-          this.sendError(session.webSocket, `Unknown message type: ${type}`);
+      if (this.announcing) await this.announcing;
+      const queryable = filters.filter(filter => filter.limit > 0);
+      const events = queryable.length > 0 ? await this.queries.query(queryable) : [];
+      if (session.subscriptions.get(id) !== subscription) return;
+      for (const event of events) {
+        if (subscription.sentWhileLoading.has(event.id) || !this.canRead(session, event)) continue;
+        this.sendText(session.webSocket, subscription.frame + event.json + ']');
       }
+      subscription.sentWhileLoading = undefined;
+      this.send(session.webSocket, ['EOSE', id]);
     } catch (error) {
-      console.error(`Error handling ${type} message:`, error);
-      this.sendError(session.webSocket, `Failed to process ${type} message`);
-    }
-  }
-
-  private async handleEvent(session: WebSocketSession, event: NostrEvent): Promise<void> {
-    try {
-      // Validate event object
-      if (!event || typeof event !== 'object') {
-        this.sendOK(session.webSocket, '', false, 'invalid: event object required');
-        return;
-      }
-
-      // Check required fields (content can be empty string but not null/undefined)
-      if (!event.id || !event.pubkey || !event.sig || !event.created_at ||
-        event.kind === undefined || !Array.isArray(event.tags) ||
-        event.content === undefined || event.content === null) {
-        this.sendOK(session.webSocket, event.id || '', false, 'invalid: missing required fields');
-        return;
-      }
-
-      // NIP-42: Reject kind 22242 events - they are for authentication only, not publishing
-      if (event.kind === 22242) {
-        this.sendOK(session.webSocket, event.id, false, 'invalid: kind 22242 events are for authentication only');
-        return;
-      }
-
-      // NIP-42: Check authentication
-      if (AUTH_REQUIRED) {
-        if (session.authenticatedPubkeys.size === 0) {
-          // Not authenticated at all
-          this.sendOK(session.webSocket, event.id, false, 'auth-required: authenticate to publish events');
-          return;
-        }
-        // Kind 1059 (gift wrap / NIP-59) uses throwaway pubkeys, so only require
-        // connection-level auth, not per-pubkey auth
-        if (event.kind !== 1059 && !session.authenticatedPubkeys.has(event.pubkey)) {
-          // Authenticated but event pubkey doesn't match - use "restricted:" per NIP-42
-          // so the client knows not to retry auth
-          this.sendOK(session.webSocket, event.id, false, 'restricted: event pubkey does not match authenticated pubkey');
-          return;
-        }
-      }
-
-      // Rate limiting (skip for excluded kinds)
-      if (!excludedRateLimitKinds.has(event.kind)) {
-        if (!session.pubkeyRateLimiter.removeToken()) {
-          console.log(`Rate limit exceeded for pubkey ${event.pubkey}`);
-          this.sendOK(session.webSocket, event.id, false, 'rate-limited: slow down there chief');
-          return;
-        }
-      }
-
-      // Verify signature
-      const isValidSignature = await verifyEventSignature(event);
-      if (!isValidSignature) {
-        console.error(`Signature verification failed for event ${event.id}`);
-        this.sendOK(session.webSocket, event.id, false, 'invalid: signature verification failed');
-        return;
-      }
-
-      // Check if pay to relay is enabled
-      // Skip for kind 1059 (gift wrap) since the pubkey is a throwaway key with no payment record
-      if (PAY_TO_RELAY_ENABLED && event.kind !== 1059) {
-        // Check per-pubkey cache first, then fall back to D1
-        let hasPaid = await this.getCachedPaymentStatus(event.pubkey);
-
-        if (hasPaid === null) {
-          // Not in cache, check database
-          hasPaid = await hasPaidForRelay(event.pubkey, this.env);
-          if (hasPaid !== null) {
-            this.setCachedPaymentStatus(event.pubkey, hasPaid);
-          }
-        }
-
-        // Block unless we know for certain they've paid.
-        // On DB errors (null), deny the event to prevent unpaid access.
-        if (hasPaid !== true) {
-          const protocol = 'https:';
-          const relayUrl = `${protocol}//${session.host}`;
-          console.error(`Event denied. Pubkey ${event.pubkey} has not paid for relay access.`);
-          this.sendOK(session.webSocket, event.id, false, `blocked: payment required. Visit ${relayUrl} to pay for relay access.`);
-          return;
-        }
-      }
-
-      // Check if pubkey is allowed (bypassed for kind 1059)
-      if (event.kind !== 1059 && !isPubkeyAllowed(event.pubkey)) {
-        console.error(`Event denied. Pubkey ${event.pubkey} is not allowed.`);
-        this.sendOK(session.webSocket, event.id, false, 'blocked: pubkey not allowed');
-        return;
-      }
-
-      // Check if event kind is allowed
-      if (!isEventKindAllowed(event.kind)) {
-        console.error(`Event denied. Event kind ${event.kind} is not allowed.`);
-        this.sendOK(session.webSocket, event.id, false, `blocked: event kind ${event.kind} not allowed`);
-        return;
-      }
-
-      // Check for blocked content
-      if (containsBlockedContent(event)) {
-        console.error('Event denied. Content contains blocked phrases.');
-        this.sendOK(session.webSocket, event.id, false, 'blocked: content contains blocked phrases');
-        return;
-      }
-
-      // Check tags
-      for (const tag of event.tags) {
-        if (!isTagAllowed(tag[0])) {
-          console.error(`Event denied. Tag '${tag[0]}' is not allowed.`);
-          this.sendOK(session.webSocket, event.id, false, `blocked: tag '${tag[0]}' not allowed`);
-          return;
-        }
-      }
-
-      // Process the event (save to database)
-      const result = await processEvent(event, session.id, this.env);
-
-      // Update session bookmark for read-after-write consistency
-      if (result.bookmark) {
-        session.bookmark = result.bookmark;
-      }
-
-      if (result.success) {
-        // Send OK to the sender
-        this.sendOK(session.webSocket, event.id, true, result.message);
-
-        // Mark as processed
-        this.processedEvents.set(event.id, Date.now());
-
-        // Invalidate relevant query caches
-        this.invalidateRelevantCaches(event);
-
-        // Broadcast to all (local + remote)
-        console.log(`DO ${this.doName} broadcasting event ${event.id}`);
-        await this.broadcastEvent(event);
-      } else {
-        this.sendOK(session.webSocket, event.id, false, result.message);
-      }
-
-    } catch (error: any) {
-      console.error('Error handling event:', error);
-      this.sendOK(session.webSocket, event?.id || '', false, `error: ${error.message}`);
-    }
-  }
-
-  private async handleReq(session: WebSocketSession, message: any[]): Promise<void> {
-    const [_, subscriptionId, ...filters] = message;
-
-    if (!subscriptionId || typeof subscriptionId !== 'string' || subscriptionId === '' || subscriptionId.length > 64) {
-      this.sendError(session.webSocket, 'Invalid subscription ID: must be non-empty string of max 64 chars');
-      return;
-    }
-
-    // NIP-42: Check authentication if required
-    if (AUTH_REQUIRED && session.authenticatedPubkeys.size === 0) {
-      this.sendClosed(session.webSocket, subscriptionId, 'auth-required: authentication required to subscribe');
-      return;
-    }
-
-    // Rate limiting
-    if (!session.reqRateLimiter.removeToken()) {
-      console.error(`REQ rate limit exceeded for subscription: ${subscriptionId}`);
-      this.sendClosed(session.webSocket, subscriptionId, 'rate-limited: slow down there chief');
-      return;
-    }
-
-    // Validate filters
-    if (filters.length === 0) {
-      this.sendClosed(session.webSocket, subscriptionId, 'error: at least one filter required');
-      return;
-    }
-
-    // Validate each filter
-    for (const filter of filters) {
-      if (typeof filter !== 'object' || filter === null) {
-        this.sendClosed(session.webSocket, subscriptionId, 'invalid: filter must be an object');
-        return;
-      }
-
-      // Validate IDs format
-      if (filter.ids) {
-        for (const id of filter.ids) {
-          if (!/^[a-f0-9]{64}$/.test(id)) {
-            this.sendClosed(session.webSocket, subscriptionId, `invalid: Invalid event ID format: ${id}`);
-            return;
-          }
-        }
-      }
-
-      // Validate authors format
-      if (filter.authors) {
-        for (const author of filter.authors) {
-          if (!/^[a-f0-9]{64}$/.test(author)) {
-            this.sendClosed(session.webSocket, subscriptionId, `invalid: Invalid author pubkey format: ${author}`);
-            return;
-          }
-        }
-      }
-
-      // Check blocked kinds
-      if (filter.kinds) {
-        const blockedKinds = filter.kinds.filter((kind: number) => !isEventKindAllowed(kind));
-        if (blockedKinds.length > 0) {
-          console.error(`Blocked kinds in subscription: ${blockedKinds.join(', ')}`);
-          this.sendClosed(session.webSocket, subscriptionId, `blocked: kinds ${blockedKinds.join(', ')} not allowed`);
-          return;
-        }
-      }
-
-      // Validate limits
-      if (filter.ids && filter.ids.length > 5000) {
-        this.sendClosed(session.webSocket, subscriptionId, 'invalid: too many event IDs (max 5000)');
-        return;
-      }
-
-      // Cap limit at 5000 if it's too high or set default if not provided
-      if (filter.limit && filter.limit > 500) {
-        filter.limit = 500;
-      } else if (!filter.limit) {
-        filter.limit = 500;
-      }
-    }
-
-    // Store subscription
-    session.subscriptions.set(subscriptionId, filters);
-
-    // Save to storage
-    await this.saveSubscriptions(session.id, session.subscriptions);
-
-    console.log(`New subscription ${subscriptionId} for session ${session.id} on DO ${this.doName}`);
-
-    try {
-      // Query events with caching
-      const result = await this.getCachedOrQuery(filters, session.bookmark);
-
-      // Update session bookmark
-      if (result.bookmark) {
-        session.bookmark = result.bookmark;
-      }
-
-      // Send events to client
-      for (const event of result.events) {
-        this.sendEvent(session.webSocket, subscriptionId, event);
-      }
-
-      // Send EOSE
-      this.sendEOSE(session.webSocket, subscriptionId);
-
-    } catch (error: any) {
-      console.error(`Error processing REQ for subscription ${subscriptionId}:`, error);
-      this.sendClosed(session.webSocket, subscriptionId, 'error: could not connect to the database');
-    }
-  }
-
-  private async handleCloseSubscription(session: WebSocketSession, subscriptionId: string): Promise<void> {
-    if (!subscriptionId) {
-      this.sendError(session.webSocket, 'Invalid subscription ID for CLOSE');
-      return;
-    }
-
-    const deleted = session.subscriptions.delete(subscriptionId);
-    if (deleted) {
-      // Save updated subscriptions to storage
-      await this.saveSubscriptions(session.id, session.subscriptions);
-
-      console.log(`Closed subscription ${subscriptionId} for session ${session.id} on DO ${this.doName}`);
-      this.sendClosed(session.webSocket, subscriptionId, 'Subscription closed');
-    } else {
-      this.sendClosed(session.webSocket, subscriptionId, 'Subscription not found');
+      if (!(error instanceof RelayBusyError)) console.error('Query failed:', error);
+      if (session.subscriptions.get(id) !== subscription) return;
+      refuse(error instanceof RelayBusyError ? 'error: relay is busy, try again shortly' : 'error: could not complete the query, try again shortly');
     }
   }
 
   // NIP-42: Handle AUTH message from client
-  private async handleAuth(session: WebSocketSession, authEvent: NostrEvent): Promise<void> {
+  private async handleAuth(session: WebSocketSession, value: unknown): Promise<void> {
+    const event = parseEvent(value);
+    const reason = typeof event === 'string' ? event : await this.checkAuthentication(session, event);
+    const id = typeof event === 'string' ? '' : event.id;
+    if (typeof event === 'string' || reason) {
+      this.send(session.webSocket, ['OK', id, false, reason]);
+      return this.recordViolation(session);
+    }
+    session.authenticatedPubkeys.add(event.pubkey);
+    this.saveSession(session);
+    this.send(session.webSocket, ['OK', id, true, '']);
+    if (PAY_TO_RELAY_ENABLED) this.hasPaid([event.pubkey]).catch(() => undefined);
+  }
+
+  private async checkAuthentication(session: WebSocketSession, event: NostrEvent): Promise<string> {
+    const tagValue = (name: string) => event.tags.find(tag => tag[0] === name)?.[1];
+    if (event.kind !== 22242) return 'invalid: auth event must be kind 22242';
+    if (Math.abs(unixTime() - event.created_at) > AUTH_TIMEOUT_MS / 1000) return 'invalid: auth event created_at is too far from current time';
+    if (!session.challenge || tagValue('challenge') !== session.challenge) return 'invalid: challenge mismatch';
+    if (session.authenticatedPubkeys.size >= LIMITS.authenticatedPubkeys) return 'restricted: too many authenticated pubkeys';
     try {
-      // Validate auth event object
-      if (!authEvent || typeof authEvent !== 'object') {
-        this.sendOK(session.webSocket, '', false, 'invalid: auth event object required');
-        return;
-      }
+      const expected = session.host.toLowerCase().replace(/:\d+$/, '');
+      if (new URL(tagValue('relay') ?? '').hostname.toLowerCase() !== expected) return `invalid: relay URL mismatch (expected ${expected})`;
+    } catch {
+      return 'invalid: missing or malformed relay tag';
+    }
+    return await verifyEvent(event) ? '' : 'invalid: event id or signature is incorrect';
+  }
 
-      // Check required fields
-      if (!authEvent.id || !authEvent.pubkey || !authEvent.sig || !authEvent.created_at ||
-        authEvent.kind === undefined || !Array.isArray(authEvent.tags) ||
-        authEvent.content === undefined) {
-        this.sendOK(session.webSocket, authEvent.id || '', false, 'invalid: missing required fields');
-        return;
-      }
+  private distribute(stored: StoredEvent, event: NostrEvent, source: string, hash?: string): void {
+    const own = source === this.name || this.children.has(source);
+    if (!this.recents.add(stored, own, hash, this.outbox.oldestPending)) return;
+    this.deliver(stored);
+    const isPrimary = this.name.endsWith('-primary');
+    const region = this.name.split('-')[1]?.toLowerCase() ?? '';
+    const peers = isPrimary ? [...this.children] : source === this.name && region ? [shardName(region, 0)] : [];
+    if (isPrimary && own) peers.push(...REGIONS.map(name => shardName(name, 0)));
+    for (const peer of peers) {
+      if (peer !== this.name && peer !== source) this.forward(peer, event);
+    }
+  }
 
-      // Verify kind is 22242
-      if (authEvent.kind !== 22242) {
-        this.sendOK(session.webSocket, authEvent.id, false, 'invalid: auth event must be kind 22242');
-        return;
-      }
+  private deliver(event: StoredEvent): void {
+    for (const subscription of this.live.match(event)) {
+      if (!this.canRead(subscription.session, event)) continue;
+      subscription.sentWhileLoading?.add(event.id);
+      this.sendText(subscription.session.webSocket, subscription.frame + event.json + ']');
+    }
+  }
 
-      // Verify signature
-      const isValidSignature = await verifyEventSignature(authEvent);
-      if (!isValidSignature) {
-        this.sendOK(session.webSocket, authEvent.id, false, 'invalid: signature verification failed');
-        return;
-      }
+  private canRead(session: WebSocketSession, event: StoredEvent): boolean {
+    if (!AUTH_REQUIRED || !PROTECTED_READ_KINDS.has(event.kind)) return true;
+    return session.authenticatedPubkeys.has(event.pubkey)
+      || event.tags.some(tag => tag[0] === 'p' && session.authenticatedPubkeys.has(tag[1]));
+  }
 
-      // Check created_at is within timeout of current time
-      const now = Math.floor(Date.now() / 1000);
-      const timeDiff = Math.abs(now - authEvent.created_at);
-      const timeoutSeconds = AUTH_TIMEOUT_MS / 1000;
-      if (timeDiff > timeoutSeconds) {
-        this.sendOK(session.webSocket, authEvent.id, false, 'invalid: auth event created_at is too far from current time');
-        return;
-      }
+  private forward(peer: string, event: NostrEvent): void {
+    let link = this.links.get(peer);
+    if (!link) this.links.set(peer, link = { events: [], sending: false, idleUntil: 0 });
+    if (link.idleUntil > Date.now()) return;
+    if (link.events.length >= PEER_QUEUE_LIMIT) link.events.shift();
+    link.events.push(event);
+    if (!link.sending) void this.drainLink(peer, link);
+  }
 
-      // Find challenge tag
-      const challengeTag = authEvent.tags.find(tag => tag[0] === 'challenge');
-      if (!challengeTag || !challengeTag[1]) {
-        this.sendOK(session.webSocket, authEvent.id, false, 'invalid: missing challenge tag');
-        return;
+  private async drainLink(peer: string, link: PeerLink): Promise<void> {
+    link.sending = true;
+    for (let failures = 0; link.events.length > 0;) {
+      let count = 0;
+      for (let bytes = 0; count < link.events.length && count < 200 && bytes < OUTBOX_GROUP_BYTES; count++) {
+        bytes += link.events[count].content.length + 500;
       }
-
-      // Verify challenge matches
-      if (!session.challenge) {
-        this.sendOK(session.webSocket, authEvent.id, false, 'invalid: no challenge was issued');
-        return;
-      }
-
-      if (challengeTag[1] !== session.challenge) {
-        this.sendOK(session.webSocket, authEvent.id, false, 'invalid: challenge mismatch');
-        return;
-      }
-
-      // Find relay tag
-      const relayTag = authEvent.tags.find(tag => tag[0] === 'relay');
-      if (!relayTag || !relayTag[1]) {
-        this.sendOK(session.webSocket, authEvent.id, false, 'invalid: missing relay tag');
-        return;
-      }
-
-      // Verify relay URL matches (check domain at minimum)
+      const events = link.events.slice(0, count);
       try {
-        const authRelayUrl = new URL(relayTag[1]);
-        const sessionHost = session.host.toLowerCase().replace(/:\d+$/, '');
-        const authHost = authRelayUrl.host.toLowerCase().replace(/:\d+$/, '');
-
-        if (authHost !== sessionHost) {
-          this.sendOK(session.webSocket, authEvent.id, false, `invalid: relay URL mismatch (expected ${sessionHost})`);
-          return;
+        const { active } = await this.callPeer<{ active: boolean }>(peer, 'broadcast', { source: this.name, events });
+        link.events.splice(0, count);
+        failures = 0;
+        if (!active) {
+          link.idleUntil = Date.now() + PEER_IDLE_MS;
+          link.events = [];
+          if (this.children.delete(peer)) void this.state.storage.delete(`child:${peer}`);
         }
-      } catch {
-        this.sendOK(session.webSocket, authEvent.id, false, 'invalid: malformed relay URL');
-        return;
-      }
-
-      // All checks passed - add pubkey to authenticated list
-      session.authenticatedPubkeys.add(authEvent.pubkey);
-
-      // Check payment status at auth time so we don't hit D1 on every EVENT
-      if (PAY_TO_RELAY_ENABLED) {
-        const paid = await hasPaidForRelay(authEvent.pubkey, this.env);
-        if (paid !== null) {
-          session.hasPaid = paid;
-          this.setCachedPaymentStatus(authEvent.pubkey, paid);
+      } catch (error) {
+        console.error(`Broadcasting to ${peer} failed:`, error);
+        if (++failures >= 3) {
+          link.events.splice(0, count);
+          failures = 0;
         }
+        await delay(250 * 2 ** failures);
       }
-
-      this.sendOK(session.webSocket, authEvent.id, true, '');
-
-    } catch (error: any) {
-      console.error('Error handling AUTH:', error);
-      this.sendOK(session.webSocket, authEvent?.id || '', false, `error: ${error.message}`);
     }
+    link.sending = false;
   }
 
-  private async broadcastEvent(event: NostrEvent): Promise<void> {
-    // Broadcast to local sessions
-    await this.broadcastToLocalSessions(event);
-
-    // Broadcast to other DOs
-    await this.broadcastToOtherDOs(event);
+  private async callPeer<T>(peer: string, action: string, body: DOBroadcastRequest | { source: string }): Promise<T> {
+    const response = await getShard(peer, this.env).fetch(new Request(`https://internal/peer/${action}?name=${peer}`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }));
+    if (!response.ok) throw new Error(`Peer ${peer} responded with ${response.status}`);
+    return await response.json() as T;
   }
 
-  private async broadcastToLocalSessions(event: NostrEvent): Promise<void> {
-    let broadcastCount = 0;
-
-    // Get all active WebSockets (including hibernated ones)
-    const activeWebSockets = this.state.getWebSockets();
-
-    for (const ws of activeWebSockets) {
-      const attachment = ws.deserializeAttachment() as SessionAttachment | null;
-      if (!attachment) continue;
-
-      // Get or recreate session
-      let session = this.sessions.get(attachment.sessionId);
-      if (!session) {
-        // Load subscriptions from storage
-        const subscriptions = await this.loadSubscriptions(attachment.sessionId);
-
-        // Recreate minimal session for broadcast (restore NIP-42 auth state from attachment)
-        session = {
-          id: attachment.sessionId,
-          webSocket: ws,
-          subscriptions,
-          pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity),
-          reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
-          bookmark: attachment.bookmark,
-          host: attachment.host,
-          challenge: attachment.challenge || (AUTH_REQUIRED ? this.generateAuthChallenge() : undefined),
-          authenticatedPubkeys: new Set(attachment.authenticatedPubkeys || []),
-          hasPaid: attachment.hasPaid
-        };
-        this.sessions.set(attachment.sessionId, session);
-      }
-
-      for (const [subscriptionId, filters] of session.subscriptions) {
-        if (this.matchesFilters(event, filters)) {
-          try {
-            this.sendEvent(ws, subscriptionId, event);
-            broadcastCount++;
-          } catch (error) {
-            console.error(`Error broadcasting to subscription ${subscriptionId}:`, error);
-          }
+  private handlePeer(action: string, body: DOBroadcastRequest): Response {
+    if (action === 'hello') {
+      const link = this.links.get(body.source);
+      if (link) link.idleUntil = 0;
+      const isChild = body.source.includes('-overflow-');
+      if (isChild && !this.children.has(body.source)) {
+        this.children.add(body.source);
+        void this.state.storage.put(`child:${body.source}`, true);
+        if (!this.name) {
+          this.name = shardName(body.source.split('-')[1], 0);
+          void this.state.storage.put('name', this.name);
         }
+        if (!this.announced) this.announce();
       }
+      return Response.json({ events: isChild ? this.recents.all() : this.recents.own() });
     }
-
-    if (broadcastCount > 0) {
-      console.log(`Event ${event.id} broadcast to ${broadcastCount} local subscriptions on DO ${this.doName}`);
-    }
+    for (const event of body.events) this.distribute(StoredEvent.from(event), event, body.source);
+    const active = this.sessions.size > 0 || this.children.size > 0;
+    if (!active) this.announced = false;
+    return Response.json({ active });
   }
 
-  private async broadcastToOtherDOs(event: NostrEvent): Promise<void> {
-    const broadcasts: Promise<Response>[] = [];
-
-    // Broadcast to all allowed endpoints except ourselves
-    for (const endpoint of RelayWebSocket.ALLOWED_ENDPOINTS) {
-      if (endpoint === this.doName) continue;
-
-      broadcasts.push(this.sendToSpecificDO(endpoint, event));
-    }
-
-    // Execute broadcasts in parallel with timeout
-    const results = await Promise.allSettled(
-      broadcasts.map(p => Promise.race([
-        p,
-        new Promise<Response>((_, reject) =>
-          setTimeout(() => reject(new Error('Broadcast timeout')), 3000)
-        )
-      ]))
-    );
-
-    const successful = results.filter(r => r.status === 'fulfilled').length;
-    console.log(`Event ${event.id} broadcast from DO ${this.doName} to ${successful}/${broadcasts.length} remote DOs`);
+  private announce(): void {
+    this.announced = true;
+    this.recents.completeSince = Date.now();
+    const region = this.name.split('-')[1]?.toLowerCase();
+    if (!region) return;
+    const peers = this.name.endsWith('-primary')
+      ? REGIONS.filter(name => name !== region).map(name => shardName(name, 0))
+      : [shardName(region, 0)];
+    const greetings = Promise.all(peers.map(async peer => {
+      const { events } = await this.callPeer<{ events: NostrEvent[] }>(peer, 'hello', { source: this.name });
+      for (const event of events) this.distribute(StoredEvent.from(event), event, peer);
+    })).catch(error => {
+      this.announced = false;
+      console.error('Announcing this shard failed:', error);
+    });
+    const announcing = Promise.race([greetings.then(() => undefined), delay(1500)]).finally(() => {
+      if (this.announcing === announcing) this.announcing = null;
+    });
+    this.announcing = announcing;
   }
 
-  private async sendToSpecificDO(doName: string, event: NostrEvent): Promise<Response> {
-    try {
-      // Ensure we're only using allowed endpoints
-      if (!RelayWebSocket.ALLOWED_ENDPOINTS.includes(doName)) {
-        throw new Error(`Invalid DO name: ${doName}`);
+  private openSession(webSocket: WebSocket, attachment: SessionAttachment): WebSocketSession {
+    const session: WebSocketSession = {
+      id: attachment.id,
+      webSocket,
+      ip: attachment.ip,
+      host: attachment.host,
+      challenge: attachment.challenge,
+      authenticatedPubkeys: new Set(attachment.pubkeys),
+      subscriptions: new Map(),
+      filterValues: 0,
+      violations: 0,
+      reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity)
+    };
+    this.sessions.set(webSocket, session);
+    if (session.ip) this.connectionsByIp.set(session.ip, (this.connectionsByIp.get(session.ip) ?? 0) + 1);
+    return session;
+  }
+
+  private saveSession(session: WebSocketSession): void {
+    session.webSocket.serializeAttachment({
+      id: session.id,
+      ip: session.ip,
+      host: session.host,
+      challenge: session.challenge,
+      pubkeys: Array.from(session.authenticatedPubkeys)
+    } satisfies SessionAttachment);
+  }
+
+  private findSession(webSocket: WebSocket): WebSocketSession | undefined {
+    const session = this.sessions.get(webSocket);
+    if (session) return session;
+    const id = (webSocket.deserializeAttachment() as SessionAttachment | null)?.id;
+    return Array.from(this.sessions.values()).find(candidate => candidate.id === id);
+  }
+
+  private async closeSession(webSocket: WebSocket): Promise<void> {
+    const session = this.findSession(webSocket);
+    if (!session) return;
+    this.sessions.delete(session.webSocket);
+    const connections = (this.connectionsByIp.get(session.ip) ?? 1) - 1;
+    if (connections > 0) {
+      this.connectionsByIp.set(session.ip, connections);
+    } else {
+      this.connectionsByIp.delete(session.ip);
+    }
+    const saved = Array.from(session.subscriptions.keys()).map(id => this.unsubscribe(session, id, false)).filter(key => key !== null);
+    await this.deleteKeys(saved);
+  }
+
+  private subscribe(session: WebSocketSession, id: string, filters: QueryFilter[]): LiveSubscription {
+    const weight = filters.reduce((total, filter) => total + countFilterValues(filter), 0);
+    const subscription: LiveSubscription = { id, session, frame: `["EVENT",${JSON.stringify(id)},`, filters: [], weight, matchedAt: 0 };
+    this.live.add(subscription, filters);
+    session.subscriptions.set(id, subscription);
+    session.filterValues += weight;
+    this.filterValues += weight;
+    return subscription;
+  }
+
+  private unsubscribe(session: WebSocketSession, id: string, remove = true): string | null {
+    const subscription = session.subscriptions.get(id);
+    if (!subscription) return null;
+    session.subscriptions.delete(id);
+    session.filterValues -= subscription.weight;
+    this.filterValues -= subscription.weight;
+    this.live.remove(subscription);
+    if (this.unsaved.delete(subscription)) return null;
+    const key = this.subscriptionKey(subscription);
+    if (remove) void this.state.storage.delete(key);
+    return key;
+  }
+
+  private subscriptionKey(subscription: LiveSubscription): string {
+    return `sub:${subscription.session.id}:${subscription.id}`;
+  }
+
+  private scheduleSave(): void {
+    if (this.saveTimer) return;
+    this.saveTimer = true;
+    setTimeout(() => {
+      this.saveTimer = false;
+      for (const subscription of this.unsaved) {
+        void this.state.storage.put(this.subscriptionKey(subscription), JSON.parse(subscription.unsaved!));
+        subscription.unsaved = undefined;
       }
+      this.unsaved.clear();
+    }, SAVE_DELAY_MS);
+  }
 
-      const id = this.env.RELAY_WEBSOCKET.idFromName(doName);
-      const locationHint = RelayWebSocket.ENDPOINT_HINTS[doName] || 'auto';
-      const stub = this.env.RELAY_WEBSOCKET.get(id, { locationHint });
-
-      // Include the target DO name in the URL
-      const url = new URL('https://internal/do-broadcast');
-      url.searchParams.set('doName', doName);
-
-      return await stub.fetch(new Request(url.toString(), {
-        method: 'POST',
-        body: JSON.stringify({
-          event,
-          sourceDoId: this.doId
-        } as DOBroadcastRequest)
-      }));
-    } catch (error) {
-      console.error(`Failed to broadcast to ${doName}:`, error);
-      throw error;
+  private async deleteKeys(keys: string[]): Promise<void> {
+    for (let i = 0; i < keys.length; i += STORAGE_BATCH) {
+      await this.state.storage.delete(keys.slice(i, i + STORAGE_BATCH));
     }
   }
 
-  private matchesFilters(event: NostrEvent, filters: NostrFilter[]): boolean {
-    return filters.some(filter => this.matchesFilter(event, filter));
-  }
-
-  private matchesFilter(event: NostrEvent, filter: NostrFilter): boolean {
-    // Check IDs
-    if (filter.ids && filter.ids.length > 0 && !filter.ids.includes(event.id)) {
-      return false;
-    }
-
-    // Check authors
-    if (filter.authors && filter.authors.length > 0 && !filter.authors.includes(event.pubkey)) {
-      return false;
-    }
-
-    // Check kinds
-    if (filter.kinds && filter.kinds.length > 0 && !filter.kinds.includes(event.kind)) {
-      return false;
-    }
-
-    // Check time bounds
-    if (filter.since && event.created_at < filter.since) {
-      return false;
-    }
-    if (filter.until && event.created_at > filter.until) {
-      return false;
-    }
-
-    // Check tag filters
-    for (const [key, values] of Object.entries(filter)) {
-      if (key.startsWith('#') && Array.isArray(values) && values.length > 0) {
-        const tagName = key.substring(1);
-        const eventTagValues = event.tags
-          .filter(tag => tag[0] === tagName)
-          .map(tag => tag[1]);
-
-        // Check if any of the filter values match any of the event's tag values
-        const hasMatch = values.some(v => eventTagValues.includes(v));
-        if (!hasMatch) {
-          return false;
+  private takeToken(limiters: Map<string, RateLimiter>, key: string, limit: RateLimiterConfig): boolean {
+    let limiter = limiters.get(key);
+    if (!limiter) {
+      if (limiters.size >= 20000) {
+        for (const [other, candidate] of limiters) {
+          if (candidate.isIdle()) limiters.delete(other);
         }
       }
+      limiters.set(key, limiter = new RateLimiter(limit.rate, limit.capacity));
     }
-
-    return true;
+    return limiter.removeToken();
   }
 
-  // NIP-42: Send AUTH challenge to client
-  private sendAuth(ws: WebSocket, challenge: string): void {
-    try {
-      const authMessage = ['AUTH', challenge];
-      ws.send(JSON.stringify(authMessage));
-    } catch (error) {
-      console.error('Error sending AUTH:', error);
-    }
+  private recordViolation(session: WebSocketSession): void {
+    if (++session.violations < MAX_VIOLATIONS) return;
+    session.webSocket.close(1008, 'Too many invalid or excessive messages');
+    void this.closeSession(session.webSocket);
+  }
+
+  private normalizeIp(ip: string): string {
+    if (!ip.includes(':')) return ip;
+    const [head, tail] = ip.toLowerCase().split('::');
+    const left = head ? head.split(':') : [];
+    const right = tail ? tail.split(':') : [];
+    const groups = tail === undefined ? left : [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right];
+    return groups.slice(0, 4).join(':');
   }
 
   // NIP-42: Generate a cryptographically secure challenge string
-  private generateAuthChallenge(): string {
-    const array = new Uint8Array(32);
-    crypto.getRandomValues(array);
-    return Array.from(array, byte => byte.toString(16).padStart(2, '0')).join('');
+  private createChallenge(): string {
+    return Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
   }
 
-  private sendOK(ws: WebSocket, eventId: string, status: boolean, message: string): void {
-    try {
-      const okMessage = ['OK', eventId, status, message || ''];
-      ws.send(JSON.stringify(okMessage));
-    } catch (error) {
-      console.error('Error sending OK:', error);
-    }
+  private notice(session: WebSocketSession, message: string): void {
+    this.send(session.webSocket, ['NOTICE', message]);
   }
 
-  private sendError(ws: WebSocket, message: string): void {
-    try {
-      const noticeMessage = ['NOTICE', message];
-      ws.send(JSON.stringify(noticeMessage));
-    } catch (error) {
-      console.error('Error sending NOTICE:', error);
-    }
+  private send(webSocket: WebSocket, message: unknown[]): void {
+    this.sendText(webSocket, JSON.stringify(message));
   }
 
-  private sendEOSE(ws: WebSocket, subscriptionId: string): void {
+  private sendText(webSocket: WebSocket, text: string): void {
     try {
-      const eoseMessage = ['EOSE', subscriptionId];
-      ws.send(JSON.stringify(eoseMessage));
-    } catch (error) {
-      console.error('Error sending EOSE:', error);
-    }
-  }
-
-  private sendClosed(ws: WebSocket, subscriptionId: string, message: string): void {
-    try {
-      const closedMessage = ['CLOSED', subscriptionId, message];
-      ws.send(JSON.stringify(closedMessage));
-    } catch (error) {
-      console.error('Error sending CLOSED:', error);
-    }
-  }
-
-  private sendEvent(ws: WebSocket, subscriptionId: string, event: NostrEvent): void {
-    try {
-      const eventMessage = ['EVENT', subscriptionId, event];
-      ws.send(JSON.stringify(eventMessage));
-    } catch (error) {
-      console.error('Error sending EVENT:', error);
-    }
+      webSocket.send(text);
+    } catch { }
   }
 }

@@ -15,9 +15,9 @@ binding = "RELAY_DATABASE"
 database_name = "nostr-relay"
 database_id = "ba4f97db-cc23-4ea0-b7da-cf8ddc3d84ef"
 
-# Cron trigger for 24hr database maintenance
+# Cron trigger for database maintenance
 [triggers]
-crons = ["0 0 * * *"]
+crons = ["*/15 * * * *"]
 
 # CPU limits (lower to 10 if not on paid Workers plan)
 [limits]

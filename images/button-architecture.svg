@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 48" width="160" height="48" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="How It Works">
+<defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="#d93a00"/><stop offset="1" stop-color="#c75a00"/></linearGradient></defs>
+<rect x="1" y="1" width="158" height="46" rx="10" fill="#1a1a1f" stroke="#ff8c00" stroke-width="1.5"/>
+<text x="80.0" y="30" font-size="17" font-weight="600" fill="#ffffff" text-anchor="middle">How It Works</text>
+</svg>
