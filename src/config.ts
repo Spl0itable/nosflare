@@ -21,7 +21,7 @@ export const relayInfo: RelayInfo = {
   description: "A serverless Nostr relay through Cloudflare Worker and D1 database",
   pubkey: "d49a9023a21dba1b3c8306ca369bf3243d8b44b8f0b6d1196607f7b0990fa8df",
   contact: "lux@fed.wtf",
-  supported_nips: [1, 2, 4, 5, 9, 11, 12, 13, 15, 16, 17, 20, 22, 25, 28, 33, 40, 42, 57],
+  supported_nips: [1, 2, 4, 5, 9, 11, 12, 13, 15, 16, 17, 20, 22, 25, 28, 33, 40, 42, 57, 59, 70],
   software: "https://github.com/Spl0itable/nosflare",
   version: "7.9.45",
   icon: "https://raw.githubusercontent.com/Spl0itable/nosflare/main/images/flare.png",
@@ -33,19 +33,18 @@ export const relayInfo: RelayInfo = {
 
   // Relay limitations
   limitation: {
-    // max_message_length: 524288, // 512KB
-    // max_subscriptions: 300,
-    // max_limit: 10000,
-    // max_subid_length: 256,
-    // max_event_tags: 2000,
-    // max_content_length: 70000,
-    // min_pow_difficulty: 0,
+    max_message_length: 524288,
+    max_subscriptions: 300,
+    max_limit: 500,
+    max_subid_length: 64,
+    max_event_tags: 5000,
+    max_content_length: 262144,
+    min_pow_difficulty: 0,
     auth_required: AUTH_REQUIRED,
     payment_required: PAY_TO_RELAY_ENABLED,
     restricted_writes: PAY_TO_RELAY_ENABLED,
-    // created_at_lower_limit: 0,
-    // created_at_upper_limit: 2147483647,
-    // default_limit: 10000
+    created_at_upper_limit: 900,
+    default_limit: 500
   },
 
   // Event retention policies (uncomment and configure as needed):
@@ -159,12 +158,25 @@ export const excludedRateLimitKinds = new Set<number>([
   1059
   // ... kinds to exclude from EVENT rate limiting Ex: 1, 2, 3
 ]);
+export const MESSAGE_RATE_LIMIT = { rate: 3000 / 60000, capacity: 1000 };
+
+export const MAX_CONNECTIONS_PER_IP = 50;
+export const MAX_CONNECTIONS_PER_SHARD = 2000;
+export const MAX_FILTER_VALUES_PER_SHARD = 1500000;
+export const MAX_OVERFLOW_SHARDS = 20;
+
+export const PROTECTED_READ_KINDS = new Set<number>([4, 1059]);
+
+export const zapRelays = ["wss://relay.damus.io", "wss://relay.primal.net", "wss://sendit.nosflare.com"];
 
 // Database pruning settings (D1 has a 10GB limit)
 export const DB_PRUNING_ENABLED = true; // Set to false to disable automatic pruning
 export const DB_SIZE_THRESHOLD_GB = 9; // Start pruning when database exceeds this size (in GB)
 export const DB_PRUNE_BATCH_SIZE = 1000; // Number of events to delete per batch
 export const DB_PRUNE_TARGET_GB = 8; // Target size to prune down to (in GB)
+
+export const DB_ARCHIVE_ENABLED = true;
+export const ARCHIVE_SHARD_SIZE_GB = 8;
 
 // Event kinds to preserve during pruning (replaceable events critical for user identity)
 // Kind 0: Profile metadata, Kind 3: Contact list, Kind 10002: Relay list
@@ -195,20 +207,12 @@ export function isEventKindAllowed(kind: number): boolean {
   return !blockedEventKinds.has(kind);
 }
 
-export function containsBlockedContent(event: NostrEvent): boolean {
-  const lowercaseContent = (event.content || "").toLowerCase();
-  const lowercaseTags = event.tags.map(tag => tag.join("").toLowerCase());
+const normalizedBlockedContent = Array.from(blockedContent, phrase => phrase.toLowerCase());
 
-  for (const blocked of blockedContent) {
-    const blockedLower = blocked.toLowerCase(); // Checks case-insensitively
-    if (
-      lowercaseContent.includes(blockedLower) ||
-      lowercaseTags.some(tag => tag.includes(blockedLower))
-    ) {
-      return true;
-    }
-  }
-  return false;
+export function containsBlockedContent(event: NostrEvent): boolean {
+  if (normalizedBlockedContent.length === 0) return false;
+  const haystacks = [event.content.toLowerCase(), ...event.tags.map(tag => tag.join("").toLowerCase())];
+  return normalizedBlockedContent.some(phrase => haystacks.some(text => text.includes(phrase)));
 }
 
 export function isTagAllowed(tag: string): boolean {
@@ -217,3 +221,21 @@ export function isTagAllowed(tag: string): boolean {
   }
   return !blockedTags.has(tag);
 }
+
+const configuredLimits = relayInfo.limitation ?? {};
+const MAX_QUERY_LIMIT = 500;
+
+export const LIMITS = {
+  messageLength: configuredLimits.max_message_length ?? 524288,
+  subscriptions: configuredLimits.max_subscriptions ?? 300,
+  subscriptionIdLength: 64,
+  filtersPerRequest: 20,
+  filterValuesPerRequest: 10000,
+  filterValuesPerSession: 50000,
+  queryLimit: Math.min(configuredLimits.max_limit ?? MAX_QUERY_LIMIT, MAX_QUERY_LIMIT),
+  eventTags: configuredLimits.max_event_tags ?? 5000,
+  contentLength: configuredLimits.max_content_length ?? 262144,
+  powDifficulty: configuredLimits.min_pow_difficulty ?? 0,
+  futureSeconds: configuredLimits.created_at_upper_limit ?? 900,
+  authenticatedPubkeys: 20
+};

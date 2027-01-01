@@ -12,6 +12,10 @@ Nosflare uses the [Session API](https://developers.cloudflare.com/d1/worker-api/
 
 This relay implementation also uses a multi-regional [Durable Objects](https://developers.cloudflare.com/durable-objects/) mesh network across 9 locations, which is used for long-lived websocket connections and broadcasting new events to all clients. This allows for real-time delivery of new events to all connected clients without the bottleneck of a single Durable Object location.
 
+Events are stored in two tiers. D1 holds the newest events along with profiles, contact lists and every other replaceable event. When D1 approaches its 10GB limit, the oldest events move into SQLite-backed Durable Objects instead of being deleted, and a new archive object is added whenever one fills up. Requests are answered from D1 first and only reach the archive when they need older events.
+
+New events are saved to the durable storage of the regional Durable Object that receives them, acknowledged and broadcast right away, then written to D1 in batches. Surges and short D1 outages are absorbed by these buffers. Each region starts additional Durable Objects when its connections exceed `MAX_CONNECTIONS_PER_SHARD`.
+
 It also uses the [Websocket Hibernation API](https://developers.cloudflare.com/durable-objects/best-practices/websockets/#websocket-hibernation-api) in order to reduce costs for billable Duration (GB-s) charges with Durable Objects so the billable usage is not incurred during periods of inactivity, but where clients haven't disconnected.
 
 ## One-click Deploy
@@ -24,7 +28,7 @@ Or, continue below to manually deploy Nosflare...
 
 ## Supported NIPs
 
-- Supports a range of [Nostr Improvement Proposals (NIPs)](https://github.com/fiatjaf/nostr/tree/master/nips), including NIPs 1, 2, 4, 5, 9, 11, 12, 15, 16, 17, 20, 22, 33, 40, 42.
+- Supports a range of [Nostr Improvement Proposals (NIPs)](https://github.com/fiatjaf/nostr/tree/master/nips), including NIPs 1, 2, 4, 5, 9, 11, 12, 13, 15, 16, 17, 20, 22, 33, 40, 42, 59, 70.
 
 ## Getting Started
 
@@ -51,6 +55,11 @@ Either fork this repo or clone it to your machine (but forking is recommended so
 *Optional:*
 - In the `src/config.ts` file: Edit the "Pay to relay" settings if you would like to charge people for access to the relay via payment in Bitcoin through a Nostr zap. This feature is enabled by default. You will want to set `PAY_TO_RELAY_ENABLED` to `false` value if you would like to disable it. Edit `relayNpub` with your own npub and enter the desired price in SATS in `RELAY_ACCESS_PRICE_SATS`, Edit `nip05Users` section to add usernames and their hex pubkey for NIP-05 verified Nostr address, Edit the `blockedPubkeys` or `allowedPubkeys ` and `blockedEventKinds` or `allowedEventKinds` to either blocklist or allowlist pubkeys and event kinds, Edit `blockedContent` to block specific words and/or phrases, Edit `excludedRateLimitKinds` to exclude event kinds from rate limiting, Edit the `blockedTags` or `allowedTags` to either blocklist or allowlist tags, and/or Edit the `blockedNip05Domains` or `allowedNip05Domains` to either blocklist or allowlist domains for the NIP-05 validation (see spam filtering note below).
 
+- Edit `relayInfo.limitation` to change the limits the relay advertises and enforces: message size, subscriptions, query limit (up to 500), tags, content length, proof of work and how far in the future an event may be dated.
+- Edit `MESSAGE_RATE_LIMIT`, `MAX_CONNECTIONS_PER_IP`, `MAX_CONNECTIONS_PER_SHARD` and `MAX_OVERFLOW_SHARDS` to tune abuse protection and scaling.
+- Edit `PROTECTED_READ_KINDS` to choose the kinds that are only served to their author and tagged recipients while `AUTH_REQUIRED` is enabled.
+- Edit `DB_SIZE_THRESHOLD_GB` and `DB_PRUNE_TARGET_GB` to choose when old events leave D1. Set `DB_ARCHIVE_ENABLED` to `false` to delete them instead of archiving them, and edit `ARCHIVE_SHARD_SIZE_GB` to change the size of each archive object.
+
 You can find full list of event kinds [here](https://github.com/nostr-protocol/nips#event-kinds) and tags [here](https://github.com/nostr-protocol/nips?tab=readme-ov-file#standardized-tags).
 
 How blocklisting and allowlisting works:
@@ -64,7 +73,7 @@ Nosflare has a default static HTML page that renders when someone visits the rel
 
 Nosflare has two optional robust spam filtering mechanisms: NIP-05 Nostr address validation and deriving hashes of event content. 
 
-The NIP-05 validation is disabled by default and must be set to `true` in `checkValidNip05` in the `src/config.ts` file and is handled within the `processEvent` function in the `src/relay-worker.ts` file. There you will see the code block for "NIP-05 validation". Furthermore, you can explicitly list domains you'd like to allow or block from publishing events.
+The NIP-05 validation is disabled by default and must be set to `true` in `checkValidNip05` in the `src/config.ts` file and is handled by the `hasValidNip05` function in the `src/relay-worker.ts` file. Furthermore, you can explicitly list domains you'd like to allow or block from publishing events.
 
 Additionally, there's an optional setting `enableAntiSpam` that is disabled by default. Setting it to `true` subjects each event submitted to the relay to generate a hash based on the author's pubkey and the content of the event. A variety of kinds are included in the duplicate checker, but can be removed from the list to skip them. This means, someone could submit an event of a note that says "Hey whatsup" and that'd be the only time that particular pubkey could ever create a single note like that. This prevents someone from repeatedly publishing the exact same note.
 
@@ -87,8 +96,9 @@ You can deploy Nosflare using either the Wrangler CLI or directly through the Cl
 6. Go to the Compute (Workers) section and click create button to start a new worker. You can import directly from a git repo or start with "Hello World" template. You can call the worker whatever you'd like. This will be the primary relay worker (the one Nostr clients connect to).
 7. If not using a connected git repo, then on the Bindings tab of the Worker, bind the `RELAY_DATABASE` variable to the D1 database you created in the Storage & Databases > D1 SQL Database section. These bindings will occur automatically and can be skipped if pushing from git to the worker.
 8. Depending what you picked in step 4, Copy the contents of `worker.js` file and paste into the online editor. Or, if files are git pushed to a repo, the Worker will automatically build from the `worker.js` script to the Worker.
-9. Save and deploy the relay worker. Visit the relay URL through HTTP request (from browser) to the landing page. This will trigger the database initialization to build the necessary database tables.
-10. Add a custom domain in the Worker's settings in Settings > Domains & Routes section (this will be the desired relay URL).
+9. Save and deploy the relay worker. Visit the relay URL through HTTP request (from browser) to the landing page. This will trigger the database initialization to build the necessary database tables, or upgrade the tables of an earlier version.
+10. Add a Cron Trigger of `*/15 * * * *` in Settings > Trigger Events if it isn't already set from `wrangler.toml`. This moves old events to the archive before D1 fills up.
+11. Add a custom domain in the Worker's settings in Settings > Domains & Routes section (this will be the desired relay URL).
 
 ## Cost Analysis & Pricing
 
@@ -99,6 +109,8 @@ View detailed pricing → [Workers](https://developers.cloudflare.com/workers/pl
 ## Pay To Relay
 
 Nosflare allows for "pay to relay", which lets the relay operator accept Bitcoin lightning payments through Nostr zaps of SATS. The price can be whatever the relay operator chooses and sets detailed above in the optional settings section. This allows relay operators to turn their relay into a paid relay. Once enabled, every event sent to the relay will have its author's pubkey checked to see if they've paid for access.
+
+Payments are verified by the relay before access is granted. The relay looks up the zap receipt on the relays listed in `zapRelays`, and checks that it was signed by the Lightning provider in the operator's Nostr profile, that it was paid by the pubkey asking for access and that it covers the price. The profile of `relayNpub` must have a Lightning address whose provider supports Nostr zaps. To grant access manually, add the hex pubkey to the `paid_pubkeys` table in D1.
 
 ![Pay to relay](images/ptr.gif)
 
