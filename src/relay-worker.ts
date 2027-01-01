@@ -1492,7 +1492,7 @@ function serveLandingPage(): Response {
         }
         ` : ''}
     </script>
-    ${PAY_TO_RELAY_ENABLED ? '<script src="https://unpkg.com/nostr-login@1.7.12/dist/unpkg.js" integrity="sha384-pRVGG5v+lZWr+RZdYqqo2EKY77aRftK5wrToZpRAe4Yv4fBfUVsXRLj9FgySs1Zg" crossorigin="anonymous" data-perms="sign_event:1" data-methods="connect,extension,local" data-dark-mode="true"></script>' : ''}
+    ${PAY_TO_RELAY_ENABLED ? '<script src="https://cdn.jsdelivr.net/gh/Spl0itable/nosflare@a3b255de4d4a2a58e454851137a004a97cb1ed96/nostr-login.js" integrity="sha384-hHw5orZIk8AFLxuRAcbsm8KWq6hR0cD1mvVfjLhqufbSsfvtkUILZZ5YCJ/C0gDQ" crossorigin="anonymous" data-perms="sign_event:9734" data-methods="connect,extension,local" data-dark-mode="true"></script>' : ''}
 </body>
 </html>
   `;

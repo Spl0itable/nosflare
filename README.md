@@ -211,6 +211,8 @@ Contributions are welcome! Please submit issues, feature requests, or pull reque
 
 Nosflare is open-sourced software licensed under the [MIT license](LICENSE).
 
+`nostr-login.js`, which handles sign-in on the relay's page, is a maintained copy of the MIT-licensed [nostr-login](https://github.com/nostrband/nostr-login) with services that no longer respond removed.
+
 ## Contact
 
 For inquiries related to Nosflare, open an issue on GitHub or reach out on Nostr:
