@@ -183,7 +183,7 @@ View detailed pricing → [Workers](https://developers.cloudflare.com/workers/pl
 
 ## Recommended Cloudflare Settings
 
-Set "CPU time limit" to `30000` in the Worker's settings, create a Page Rule with a "cache everything" rule and a long edge TTL, and enable rate limiting to protect the relay from abuse.
+Set "CPU time limit" to `300000` in the Worker's settings, create a Page Rule with a "cache everything" rule and a long edge TTL, and enable rate limiting to protect the relay from abuse.
 
 <details>
 <summary>Show examples</summary>
