@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 850" width="1000" height="850" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Nosflare architecture</title>
+<desc id="d">Nostr clients connect to a Cloudflare Worker, which sends each connection to Durable Objects in one of 9 regions. The regions share new events, buffer writes and store them in D1 in batches. The oldest events move from D1 to archive Durable Objects.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" fill="#ff8c00"/></marker><marker id="b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff8c00"/></marker></defs>
+<rect width="1000" height="850" rx="18" fill="#0f0f12"/>
+<rect x="330" y="30" width="340" height="76" rx="12" fill="#26262e" stroke="#3a3a44" stroke-width="1.5" />
+<text x="500" y="62" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">Nostr clients</text>
+<text x="500" y="88" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">web, mobile and bots</text>
+<line x1="500" y1="106" x2="500" y2="152" stroke="#ff8c00" stroke-width="2.5" marker-end="url(#a)" marker-start="url(#b)"/>
+<rect x="40" y="158" width="920" height="84" rx="12" fill="#2b1a10" stroke="#ff6a1f" stroke-width="1.5" />
+<text x="500" y="192" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">Cloudflare Worker</text>
+<text x="500" y="220" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">Sends each connection to its region and serves relay info, NIP-05 names and payments</text>
+<line x1="180" y1="242" x2="180" y2="312" stroke="#ff8c00" stroke-width="2.5" marker-end="url(#a)" marker-start="url(#b)"/>
+<line x1="500" y1="242" x2="500" y2="312" stroke="#ff8c00" stroke-width="2.5" marker-end="url(#a)" marker-start="url(#b)"/>
+<line x1="820" y1="242" x2="820" y2="312" stroke="#ff8c00" stroke-width="2.5" marker-end="url(#a)" marker-start="url(#b)"/>
+<rect x="20" y="262" width="960" height="302" rx="16" fill="none" stroke="#55555f" stroke-width="1.5" stroke-dasharray="6 6"/>
+<rect x="196" y="250" width="288" height="26" fill="#0f0f12"/>
+<text x="340" y="269" font-size="17" font-weight="600" fill="#ffb066" text-anchor="middle">Durable Objects in 9 regions</text>
+<rect x="40" y="318" width="280" height="194" rx="12" fill="#1a1a1f" stroke="#3a3a44" stroke-width="1.5" />
+<text x="180" y="350" font-size="19" font-weight="600" fill="#ffffff" text-anchor="middle">North America</text>
+<rect x="60" y="368" width="240" height="34" rx="8" fill="#26262e" stroke="#3a3a44" stroke-width="1.5" />
+<text x="180" y="390" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">Live connections</text>
+<rect x="60" y="412" width="240" height="34" rx="8" fill="#26262e" stroke="#3a3a44" stroke-width="1.5" />
+<text x="180" y="434" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">Signature checks and limits</text>
+<rect x="60" y="456" width="240" height="34" rx="8" fill="#26262e" stroke="#3a3a44" stroke-width="1.5" />
+<text x="180" y="478" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">Durable write buffer</text>
+<rect x="360" y="318" width="280" height="194" rx="12" fill="#1a1a1f" stroke="#3a3a44" stroke-width="1.5" />
+<text x="500" y="350" font-size="19" font-weight="600" fill="#ffffff" text-anchor="middle">Europe</text>
+<rect x="380" y="368" width="240" height="34" rx="8" fill="#26262e" stroke="#3a3a44" stroke-width="1.5" />
+<text x="500" y="390" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">Live connections</text>
+<rect x="380" y="412" width="240" height="34" rx="8" fill="#26262e" stroke="#3a3a44" stroke-width="1.5" />
+<text x="500" y="434" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">Signature checks and limits</text>
+<rect x="380" y="456" width="240" height="34" rx="8" fill="#26262e" stroke="#3a3a44" stroke-width="1.5" />
+<text x="500" y="478" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">Durable write buffer</text>
+<rect x="680" y="318" width="280" height="194" rx="12" fill="#1a1a1f" stroke="#3a3a44" stroke-width="1.5" />
+<text x="820" y="350" font-size="19" font-weight="600" fill="#ffffff" text-anchor="middle">Asia-Pacific</text>
+<rect x="700" y="368" width="240" height="34" rx="8" fill="#26262e" stroke="#3a3a44" stroke-width="1.5" />
+<text x="820" y="390" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">Live connections</text>
+<rect x="700" y="412" width="240" height="34" rx="8" fill="#26262e" stroke="#3a3a44" stroke-width="1.5" />
+<text x="820" y="434" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">Signature checks and limits</text>
+<rect x="700" y="456" width="240" height="34" rx="8" fill="#26262e" stroke="#3a3a44" stroke-width="1.5" />
+<text x="820" y="478" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">Durable write buffer</text>
+<line x1="326" y1="415" x2="354" y2="415" stroke="#ff8c00" stroke-width="2.5" marker-end="url(#a)" marker-start="url(#b)"/>
+<line x1="646" y1="415" x2="674" y2="415" stroke="#ff8c00" stroke-width="2.5" marker-end="url(#a)" marker-start="url(#b)"/>
+<text x="300" y="544" font-size="16" font-weight="400" fill="#a9a9b4" text-anchor="middle">New events reach all regions</text>
+<text x="620" y="544" font-size="16" font-weight="400" fill="#a9a9b4" text-anchor="middle">Busy regions add more objects</text>
+<line x1="180" y1="512" x2="180" y2="634" stroke="#ff8c00" stroke-width="2.5" marker-end="url(#a)"/>
+<line x1="420" y1="640" x2="420" y2="518" stroke="#ff8c00" stroke-width="2.5" marker-end="url(#a)"/>
+<line x1="820" y1="640" x2="820" y2="518" stroke="#ff8c00" stroke-width="2.5" marker-end="url(#a)"/>
+<rect x="118" y="582" width="124" height="28" rx="14" fill="#0f0f12" stroke="#3a3a44"/>
+<text x="180" y="601" font-size="15" font-weight="400" fill="#ffb066" text-anchor="middle">batched writes</text>
+<rect x="358" y="582" width="124" height="28" rx="14" fill="#0f0f12" stroke="#3a3a44"/>
+<text x="420" y="601" font-size="15" font-weight="400" fill="#ffb066" text-anchor="middle">queries</text>
+<rect x="758" y="582" width="124" height="28" rx="14" fill="#0f0f12" stroke="#3a3a44"/>
+<text x="820" y="601" font-size="15" font-weight="400" fill="#ffb066" text-anchor="middle">older results</text>
+<rect x="40" y="640" width="520" height="170" rx="12" fill="#1a1a1f" stroke="#ff8c00" stroke-width="1.5" />
+<text x="300" y="676" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">D1 database</text>
+<text x="300" y="702" font-size="17" font-weight="600" fill="#ffb066" text-anchor="middle">Newest events</text>
+<text x="300" y="742" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">Every profile and contact list stays here</text>
+<text x="300" y="768" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">Read replicas close to your users</text>
+<rect x="696" y="656" width="264" height="154" rx="12" fill="#1a1a1f" stroke="#3a3a44" stroke-width="1.5" />
+<rect x="688" y="648" width="264" height="154" rx="12" fill="#1a1a1f" stroke="#3a3a44" stroke-width="1.5" />
+<rect x="680" y="640" width="264" height="154" rx="12" fill="#1a1a1f" stroke="#ff8c00" stroke-width="1.5" />
+<text x="812" y="676" font-size="21" font-weight="600" fill="#ffffff" text-anchor="middle">Archive objects</text>
+<text x="812" y="702" font-size="17" font-weight="600" fill="#ffb066" text-anchor="middle">Older events</text>
+<text x="812" y="742" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">About 8 GB each</text>
+<text x="812" y="768" font-size="16" font-weight="400" fill="#c9c9d1" text-anchor="middle">Added automatically</text>
+<line x1="560" y1="725" x2="674" y2="725" stroke="#ff8c00" stroke-width="2.5" marker-end="url(#a)"/>
+<text x="617" y="710" font-size="15" font-weight="400" fill="#ffb066" text-anchor="middle">oldest events</text>
+<text x="617" y="750" font-size="15" font-weight="400" fill="#ffb066" text-anchor="middle">at 9 GB</text>
+</svg>

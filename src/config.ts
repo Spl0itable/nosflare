@@ -23,7 +23,7 @@ export const relayInfo: RelayInfo = {
   contact: "lux@fed.wtf",
   supported_nips: [1, 2, 4, 5, 9, 11, 12, 13, 15, 16, 17, 20, 22, 25, 28, 33, 40, 42, 57, 59, 70],
   software: "https://github.com/Spl0itable/nosflare",
-  version: "7.9.45",
+  version: "7.9.46",
   icon: "https://raw.githubusercontent.com/Spl0itable/nosflare/main/images/flare.png",
 
   // Optional fields (uncomment as needed):
@@ -167,7 +167,7 @@ export const MAX_OVERFLOW_SHARDS = 20;
 
 export const PROTECTED_READ_KINDS = new Set<number>([4, 1059]);
 
-export const zapRelays = ["wss://relay.damus.io", "wss://relay.primal.net", "wss://sendit.nosflare.com"];
+export const zapRelays = ["wss://relay.damus.io", "wss://relay.primal.net", "wss://nos.lol"];
 
 // Database pruning settings (D1 has a 10GB limit)
 export const DB_PRUNING_ENABLED = true; // Set to false to disable automatic pruning

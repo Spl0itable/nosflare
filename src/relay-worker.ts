@@ -49,7 +49,8 @@ const TAG_SELECTIVITY = ['e', 'a', 'd', 'p', 'r', 'u', 't', 's', 'L'];
 const MAX_TAG_VALUE_LENGTH = 1024;
 const MAX_TAG_CANDIDATES = 10000;
 const MAX_RESULT_BYTES = 8 * 1024 * 1024;
-const SCHEMA_REVISION = '1';
+const SCHEMA_REVISION = '2';
+const INVOICE_LIFETIME_SECONDS = 7 * 86400;
 
 const encoder = new TextEncoder();
 const unixTime = () => Math.floor(Date.now() / 1000);
@@ -127,6 +128,15 @@ const DATABASE_TABLES = [
     amount_sats INTEGER,
     created_timestamp INTEGER DEFAULT (strftime('%s', 'now'))
   )`,
+  `CREATE TABLE IF NOT EXISTS payment_invoices (
+    invoice TEXT PRIMARY KEY,
+    pubkey TEXT NOT NULL,
+    verify_url TEXT,
+    created_at INTEGER NOT NULL,
+    checked_at INTEGER NOT NULL DEFAULT 0,
+    paid_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_payment_invoices_pubkey ON payment_invoices(pubkey, created_at)`,
   `CREATE TABLE IF NOT EXISTS content_hashes (
     hash TEXT PRIMARY KEY,
     event_id TEXT NOT NULL,
@@ -193,14 +203,18 @@ let databaseReady: Promise<void> | null = null;
 let databaseRetryAt = 0;
 
 export function ensureDatabase(env: Env): Promise<void> {
-  if (!databaseReady || (databaseRetryAt > 0 && databaseRetryAt <= Date.now())) {
-    databaseRetryAt = 0;
-    databaseReady = initializeDatabase(env.RELAY_DATABASE).catch(error => {
+  if (!databaseReady || databaseRetryAt <= Date.now()) {
+    databaseRetryAt = Date.now() + 60000;
+    databaseReady = initializeDatabase(env.RELAY_DATABASE).then(() => {
+      databaseReady = Promise.resolve();
+      databaseRetryAt = Infinity;
+    }, error => {
       databaseRetryAt = Date.now() + 30000;
       throw error;
     });
   }
-  return databaseReady;
+  if (databaseRetryAt === Infinity) return databaseReady;
+  return Promise.race([databaseReady, delay(60000).then(() => { throw new Error('Database initialization timed out'); })]);
 }
 
 async function readSetting(session: D1DatabaseSession, key: string): Promise<string | null> {
@@ -431,7 +445,7 @@ function invoiceMillisats(invoice: string): number {
   return Math.floor(Number(match[1]) * unit);
 }
 
-async function fetchFromRelays(relays: string[], filter: object, timeoutMs = 4000): Promise<NostrEvent[]> {
+async function fetchFromRelays(relays: string[], filters: object[], timeoutMs = 4000): Promise<NostrEvent[]> {
   const found = new Map<string, NostrEvent>();
   await Promise.all(relays.map(relay => new Promise<void>(resolve => {
     let socket: WebSocket;
@@ -446,14 +460,14 @@ async function fetchFromRelays(relays: string[], filter: object, timeoutMs = 400
     } catch {
       return finish();
     }
-    socket.addEventListener('open', () => socket.send(JSON.stringify(['REQ', 'lookup', filter])));
+    socket.addEventListener('open', () => socket.send(JSON.stringify(['REQ', 'lookup', ...filters])));
     socket.addEventListener('message', message => {
       try {
         const data = JSON.parse(String(message.data)) as NostrMessage;
         if (data[0] === 'EOSE' || data[0] === 'CLOSED') return finish();
-        if (data[0] !== 'EVENT' || found.size >= 1000) return;
+        if (data[0] !== 'EVENT' || found.size >= 2000) return;
         const event = parseEvent(data[2]);
-        if (typeof event !== 'string') found.set(event.id, event);
+        if (typeof event !== 'string') found.set(`${event.id}:${event.sig}`, event);
       } catch { }
     });
     socket.addEventListener('error', finish);
@@ -466,7 +480,7 @@ async function fetchFromRelays(relays: string[], filter: object, timeoutMs = 400
 async function fetchProfile(pubkey: string, relays: string[], env: Env): Promise<Record<string, any> | null> {
   const filter: QueryFilter = { kinds: [0], authors: [pubkey], tags: [], limit: 1 };
   const [[local]] = await queryDatabase([[filter]], env).then(results => results[0].events);
-  const candidates = local ? [JSON.parse(local.json) as NostrEvent] : await fetchFromRelays(relays, { kinds: [0], authors: [pubkey], limit: 1 });
+  const candidates = local ? [JSON.parse(local.json) as NostrEvent] : await fetchFromRelays(relays, [{ kinds: [0], authors: [pubkey], limit: 1 }]);
   candidates.sort((a, b) => b.created_at - a.created_at);
   for (const event of candidates) {
     if (event.kind !== 0 || event.pubkey !== pubkey || !(await verifyEvent(event))) continue;
@@ -490,8 +504,8 @@ function parseInternetIdentifier(value: unknown): { name: string; domain: string
   return /^[a-z0-9._+-]{1,64}$/.test(name) && DOMAIN.test(domain) ? { name, domain } : null;
 }
 
-async function fetchJson(url: string, maxBytes = 1024 * 1024): Promise<any> {
-  const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(5000), headers: { Accept: 'application/json' } });
+async function fetchJson(url: string, redirect: 'manual' | 'follow' = 'manual', maxBytes = 1024 * 1024): Promise<any> {
+  const response = await fetch(url, { redirect, signal: AbortSignal.timeout(8000), headers: { Accept: 'application/json' } });
   if (!response.ok || !response.body || Number(response.headers.get('Content-Length') ?? 0) > maxBytes) {
     await response.body?.cancel();
     return null;
@@ -512,61 +526,127 @@ async function fetchJson(url: string, maxBytes = 1024 * 1024): Promise<any> {
   return JSON.parse(text + decoder.decode());
 }
 
-let zapProvider: { pubkey: string; expires: number } | null = null;
+interface ZapProvider {
+  callback: string;
+  pubkey: string;
+}
 
-async function getZapProviderPubkey(env: Env): Promise<string | null> {
-  if (zapProvider && zapProvider.expires > Date.now()) return zapProvider.pubkey;
+let zapProvider: { details: ZapProvider; expires: number } | null = null;
+
+async function getZapProvider(env: Env): Promise<ZapProvider> {
+  if (zapProvider && zapProvider.expires > Date.now()) return zapProvider.details;
   const profile = await fetchProfile(operatorPubkey(), zapRelays, env);
   const address = parseInternetIdentifier(profile?.lud16);
   const lnurl = typeof profile?.lud06 === 'string' ? decodeBech32(profile.lud06, 'lnurl') : null;
   const url = address
     ? `https://${address.domain}/.well-known/lnurlp/${encodeURIComponent(address.name)}`
     : lnurl ? new TextDecoder().decode(lnurl) : '';
-  if (!url.startsWith('https://')) return null;
-  const provider = await fetchJson(url);
-  if (!provider?.allowsNostr || typeof provider.nostrPubkey !== 'string' || !HEX_64.test(provider.nostrPubkey)) return null;
-  zapProvider = { pubkey: provider.nostrPubkey, expires: Date.now() + 600000 };
-  return zapProvider.pubkey;
-}
-
-async function readZapReceipt(receipt: NostrEvent, payer: string, provider: string): Promise<number> {
-  const operator = operatorPubkey();
-  const tagValue = (event: NostrEvent, name: string) => event.tags.find(tag => tag[0] === name)?.[1] ?? '';
-  if (receipt.kind !== 9735 || receipt.pubkey !== provider || receipt.created_at < unixTime() - 86400) return 0;
-  const amount = invoiceMillisats(tagValue(receipt, 'bolt11'));
-  if (amount < RELAY_ACCESS_PRICE_SATS * 1000) return 0;
-  let request: NostrEvent | string;
-  try {
-    request = parseEvent(JSON.parse(tagValue(receipt, 'description')));
-  } catch {
-    return 0;
+  const provider = url.startsWith('https://') ? await fetchJson(url, 'follow') : null;
+  if (!provider?.allowsNostr || !HEX_64.test(String(provider.nostrPubkey)) || !String(provider.callback).startsWith('https://')) {
+    throw new Error('Zap provider for the relay operator could not be resolved');
   }
-  if (typeof request === 'string' || request.kind !== 9734 || request.pubkey !== payer) return 0;
-  if (tagValue(request, 'p') !== operator || request.tags.some(tag => tag[0] === 'e' || tag[0] === 'a')) return 0;
-  const requested = tagValue(request, 'amount');
-  if (requested && Number(requested) !== amount) return 0;
-  return await verifyEvent(receipt) && await verifyEvent(request) ? Math.floor(amount / 1000) : 0;
+  zapProvider = { details: { callback: provider.callback, pubkey: provider.nostrPubkey }, expires: Date.now() + 600000 };
+  return zapProvider.details;
 }
 
-const paymentChecks = new Map<string, Promise<boolean>>();
+const tagValues = (event: NostrEvent, name: string) => event.tags.filter(tag => tag[0] === name).map(tag => tag[1]);
+
+async function parseZapRequest(value: string | null, millisats: number): Promise<NostrEvent | null> {
+  if (!value || value.length > 8192) return null;
+  let event: NostrEvent | string;
+  try {
+    event = parseEvent(JSON.parse(value));
+  } catch {
+    return null;
+  }
+  if (typeof event === 'string' || event.kind !== 9734 || Math.abs(event.created_at - unixTime()) > 600) return null;
+  if (tagValues(event, 'p').join() !== operatorPubkey() || tagValues(event, 'amount').join() !== String(millisats)) return null;
+  return await verifyEvent(event) ? event : null;
+}
+
+async function createInvoice(url: URL, env: Env): Promise<string | null> {
+  const millisats = RELAY_ACCESS_PRICE_SATS * 1000;
+  const zapRequest = await parseZapRequest(url.searchParams.get('nostr'), millisats);
+  if (!zapRequest) return null;
+
+  await ensureDatabase(env);
+  const provider = await getZapProvider(env);
+  const callback = new URL(provider.callback);
+  callback.searchParams.set('amount', String(millisats));
+  callback.searchParams.set('nostr', JSON.stringify(zapRequest));
+  const result = await fetchJson(callback.href, 'follow');
+  const invoice = typeof result?.pr === 'string' ? result.pr.toLowerCase() : '';
+  if (invoiceMillisats(invoice) !== millisats) throw new Error('Zap provider returned an unusable invoice');
+
+  const verifyUrl = typeof result.verify === 'string' && result.verify.startsWith('https://') ? result.verify : null;
+  const session = env.RELAY_DATABASE.withSession('first-primary');
+  await session.batch([
+    session.prepare('DELETE FROM payment_invoices WHERE created_at < ?').bind(unixTime() - INVOICE_LIFETIME_SECONDS),
+    session.prepare('INSERT INTO payment_invoices (invoice, pubkey, verify_url, created_at) VALUES (?, ?, ?, ?)')
+      .bind(invoice, zapRequest.pubkey, verifyUrl, unixTime()),
+  ]);
+  return invoice;
+}
+
+interface PendingInvoice {
+  invoice: string;
+  verify_url: string | null;
+  created_at: number;
+}
+
+async function findPaidInvoice(pubkey: string, pending: PendingInvoice[], env: Env): Promise<string | undefined> {
+  const settled = await Promise.all(pending.map(async ({ invoice, verify_url }) => {
+    const status = verify_url ? await fetchJson(verify_url, 'follow').catch(() => null) : null;
+    return status?.settled === true && String(status.pr ?? invoice).toLowerCase() === invoice;
+  }));
+  const index = settled.indexOf(true);
+  if (index >= 0) return pending[index].invoice;
+
+  const provider = await getZapProvider(env);
+  const filter = {
+    kinds: [9735],
+    authors: [provider.pubkey],
+    '#p': [operatorPubkey()],
+    since: Math.min(...pending.map(row => row.created_at)) - 60,
+  };
+  const invoices = new Set(pending.map(row => row.invoice));
+  for (const receipt of await fetchFromRelays(zapRelays, [{ ...filter, '#P': [pubkey], limit: 100 }, { ...filter, limit: 500 }])) {
+    const invoice = tagValues(receipt, 'bolt11')[0]?.toLowerCase();
+    if (receipt.kind !== 9735 || receipt.pubkey !== provider.pubkey || !invoices.has(invoice)) continue;
+    if (await verifyEvent(receipt)) return invoice;
+  }
+}
+
 const paymentLimiters = new Map<string, RateLimiter>();
+
+function canRequestPayment(request: Request): boolean {
+  const ip = request.headers.get('CF-Connecting-IP') ?? '';
+  if (paymentLimiters.size >= 10000) paymentLimiters.clear();
+  let limiter = paymentLimiters.get(ip);
+  if (!limiter) paymentLimiters.set(ip, limiter = new RateLimiter(10 / 60000, 10));
+  return limiter.removeToken();
+}
 
 async function confirmPayment(pubkey: string, env: Env): Promise<boolean> {
   if ((await hasPaidForRelay([pubkey], env)).has(pubkey)) return true;
-  const provider = await getZapProviderPubkey(env);
-  if (!provider) throw new Error('Zap provider for the relay operator could not be resolved');
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) await delay(2000);
-    const receipts = await fetchFromRelays(zapRelays, { kinds: [9735], '#p': [operatorPubkey()], since: unixTime() - 86400, limit: 500 });
-    for (const receipt of receipts) {
-      const amountSats = await readZapReceipt(receipt, pubkey, provider);
-      if (amountSats > 0) {
-        await savePaidPubkey(pubkey, amountSats, env);
-        return true;
-      }
-    }
-  }
-  return false;
+  const session = env.RELAY_DATABASE.withSession('first-primary');
+  const now = unixTime();
+  const pending = await session.prepare(`
+    UPDATE payment_invoices SET checked_at = ?1
+    WHERE invoice IN (
+      SELECT invoice FROM payment_invoices
+      WHERE pubkey = ?2 AND paid_at IS NULL AND created_at > ?3 AND checked_at <= ?1 - 3
+      ORDER BY created_at DESC LIMIT 20
+    )
+    RETURNING invoice, verify_url, created_at
+  `).bind(now, pubkey, now - INVOICE_LIFETIME_SECONDS).all<PendingInvoice>();
+  if (pending.results.length === 0) return false;
+
+  const invoice = await findPaidInvoice(pubkey, pending.results, env);
+  if (!invoice) return false;
+  await savePaidPubkey(pubkey, invoiceMillisats(invoice) / 1000, env);
+  await session.prepare('UPDATE payment_invoices SET paid_at = ? WHERE invoice = ?').bind(now, invoice).run();
+  return true;
 }
 
 // NIP-05 validation
@@ -1368,7 +1448,21 @@ function serveLandingPage(): Response {
             }, 500);
         });
 
+        function requestInvoicesFromRelay() {
+            const originalFetch = window.fetch.bind(window);
+            window.fetch = async (input, options) => {
+                const url = typeof input === 'string' ? new URL(input, window.location.href) : null;
+                const zapRequest = url && url.searchParams.has('amount') ? url.searchParams.get('nostr') : null;
+                if (!zapRequest) return originalFetch(input, options);
+                if (!window.nostr || JSON.parse(zapRequest).pubkey !== await window.nostr.getPublicKey()) {
+                    throw new Error('Sign in with Nostr and approve the payment request, then try again');
+                }
+                return originalFetch('/api/invoice?amount=' + url.searchParams.get('amount') + '&nostr=' + encodeURIComponent(zapRequest));
+            };
+        }
+
         async function initPayment() {
+            requestInvoicesFromRelay();
             const script = document.createElement('script');
             script.src = 'https://cdn.jsdelivr.net/gh/Spl0itable/nosflare@b8bb24acdbeea674ebfad19447fd384b561c89a5/nostr-zap.js';
             script.integrity = 'sha384-SumdwI2P8UFImJGgCitUM/2DhMB71Oe2TJ/4clwgYUM+4wVcxjFGNp6zdrJxfVNW';
@@ -1445,7 +1539,7 @@ async function handleCheckPayment(url: URL, env: Env): Promise<Response> {
   const pubkey = url.searchParams.get('pubkey') ?? '';
   if (!HEX_64.test(pubkey)) return jsonResponse({ error: 'Invalid pubkey' }, 400);
   try {
-    return jsonResponse({ paid: (await hasPaidForRelay([pubkey], env)).has(pubkey) }, 200, { 'Cache-Control': 'no-store' });
+    return jsonResponse({ paid: await confirmPayment(pubkey, env) }, 200, { 'Cache-Control': 'no-store' });
   } catch (error) {
     console.error('Payment lookup failed:', error);
     return jsonResponse({ error: 'Unable to verify payment status' }, 503);
@@ -1456,24 +1550,30 @@ async function handlePaymentNotification(request: Request, url: URL, env: Env): 
   const pubkey = url.searchParams.get('npub') ?? '';
   if (!HEX_64.test(pubkey)) return jsonResponse({ error: 'Invalid pubkey' }, 400);
 
-  const ip = request.headers.get('CF-Connecting-IP') ?? '';
-  if (paymentLimiters.size >= 10000) paymentLimiters.clear();
-  let limiter = paymentLimiters.get(ip);
-  if (!limiter) paymentLimiters.set(ip, limiter = new RateLimiter(10 / 60000, 10));
-  if (!limiter.removeToken()) return jsonResponse({ success: false, message: 'Too many requests, try again in a minute' }, 429);
+  if (!canRequestPayment(request)) return jsonResponse({ success: false, message: 'Too many requests, try again in a minute' }, 429);
 
-  let check = paymentChecks.get(pubkey);
-  if (!check) {
-    check = confirmPayment(pubkey, env).finally(() => paymentChecks.delete(pubkey));
-    paymentChecks.set(pubkey, check);
-  }
   try {
-    return await check
-      ? jsonResponse({ success: true, message: 'Payment recorded successfully' })
-      : jsonResponse({ success: false, message: 'No matching payment was found yet' }, 402);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt > 0) await delay(3000);
+      if (await confirmPayment(pubkey, env)) return jsonResponse({ success: true, message: 'Payment recorded successfully' });
+    }
+    return jsonResponse({ success: false, message: 'No matching payment was found yet' }, 402);
   } catch (error) {
     console.error('Payment verification failed:', error);
     return jsonResponse({ success: false, message: 'Payment could not be verified, try again shortly' }, 503);
+  }
+}
+
+async function handleInvoiceRequest(request: Request, url: URL, env: Env): Promise<Response> {
+  if (!canRequestPayment(request)) return jsonResponse({ status: 'ERROR', reason: 'Too many requests, try again in a minute' }, 429);
+  try {
+    const invoice = await createInvoice(url, env);
+    return invoice
+      ? jsonResponse({ pr: invoice, routes: [] }, 200, { 'Cache-Control': 'no-store' })
+      : jsonResponse({ status: 'ERROR', reason: 'Invalid payment request' }, 400);
+  } catch (error) {
+    console.error('Invoice request failed:', error);
+    return jsonResponse({ status: 'ERROR', reason: 'An invoice could not be created, try again shortly' }, 503);
   }
 }
 
@@ -1762,6 +1862,9 @@ export default {
 
       if (PAY_TO_RELAY_ENABLED && url.pathname === '/api/check-payment') {
         return await handleCheckPayment(url, env);
+      }
+      if (PAY_TO_RELAY_ENABLED && url.pathname === '/api/invoice') {
+        return await handleInvoiceRequest(request, url, env);
       }
 
       // Main endpoints
