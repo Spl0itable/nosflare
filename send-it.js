@@ -2065,12 +2065,59 @@ function containsBlockedContent(event) {
   return false;
 }
 
-async function fetchRelays() {
+function refusalReason(event) {
+  if (event.kind === 22242) return "invalid: sign-in events are not passed on";
+  if (event.tags.some((tag) => tag[0] === "-")) return "invalid: this event is marked as not to be rebroadcast";
+  const expiration = event.tags.find((tag) => tag[0] === "expiration");
+  if (expiration && Number(expiration[1]) <= Date.now() / 1000) return "invalid: this event has expired";
+  if (!isPubkeyAllowed(event.pubkey)) return "blocked: the pubkey is not allowed";
+  if (!isEventKindAllowed(event.kind)) return `blocked: event kind ${event.kind} is not allowed`;
+  if (containsBlockedContent(event)) return "blocked: the event contains blocked content";
+  return null;
+}
+
+var ownHostnames = /* @__PURE__ */ new Set(["sendit.nosflare.com"]);
+var mainRelays = [
+  "wss://relay.damus.io",
+  "wss://nos.lol",
+  "wss://relay.primal.net",
+  "wss://relay.coinos.io",
+  "wss://relay.snort.social"
+];
+var silentRelays = /* @__PURE__ */ new Map();
+
+function normalizeRelayUrl(address) {
+  try {
+    const url = new URL(address);
+    const host = url.hostname;
+    if (url.protocol !== "wss:" && url.protocol !== "ws:") return null;
+    if (ownHostnames.has(host) || !host.includes(".") || /^[\d.]+$/.test(host) || /\.(onion|i2p|loki|local|internal)$/.test(host)) return null;
+    return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, "")}${url.search}`;
+  } catch {
+    return null;
+  }
+}
+
+function orderRelays(openTimes) {
+  const others = [...openTimes.keys()].filter((relay) => !mainRelays.includes(relay));
+  others.sort((a, b) => openTimes.get(a) - openTimes.get(b));
+  return [...mainRelays, ...others];
+}
+
+function addFallbackRelays(openTimes) {
+  for (const address of getFallbackRelays()) {
+    const relay = normalizeRelayUrl(address);
+    if (relay && !openTimes.has(relay)) openTimes.set(relay, 3000);
+  }
+}
+
+async function fetchRelays(slots) {
   const cached = relayCache.get("relay_list");
   if (cached) return cached;
 
+  const openTimes = /* @__PURE__ */ new Map();
   try {
-    const monitorPubkeys = await discoverMonitors();
+    const monitorPubkeys = await discoverMonitors(slots);
     const bootstrapRelays = [
       "wss://relay.nostr.watch",
       "wss://relaypag.es",
@@ -2079,7 +2126,6 @@ async function fetchRelays() {
       "wss://relay.primal.net",
     ];
     
-    const onlineRelays = new Set();
     const sixHoursAgo = Math.floor(Date.now() / 1000) - 21600;
     const filters = [{
       kinds: [30166],
@@ -2093,15 +2139,12 @@ async function fetchRelays() {
     
     const queryPromises = bootstrapRelays.map(async (relayUrl) => {
       try {
-        const relayEvents = await queryRelay(relayUrl, filters);
-        relayEvents.forEach(event => {
-          const dTag = event.tags.find(tag => tag[0] === 'd');
-          if (dTag && dTag[1]) {
-            const relayUrl = dTag[1];
-            if (relayUrl.startsWith('wss://') || relayUrl.startsWith('ws://')) {
-              onlineRelays.add(relayUrl);
-            }
-          }
+        const relayEvents = await queryRelay(relayUrl, filters, slots);
+        relayEvents.forEach((event) => {
+          const relay = normalizeRelayUrl(event.tags.find((tag) => tag[0] === "d")?.[1]);
+          if (!relay) return;
+          const openTime = Number(event.tags.find((tag) => tag[0] === "rtt-open")?.[1]) || 3000;
+          openTimes.set(relay, Math.min(openTime, openTimes.get(relay) ?? Infinity));
         });
       } catch (error) {
         console.error(`Error querying relay ${relayUrl}:`, error);
@@ -2109,26 +2152,26 @@ async function fetchRelays() {
     });
     
     await Promise.all(queryPromises);
-    bootstrapRelays.forEach(relay => onlineRelays.add(relay));
+    bootstrapRelays.forEach((relay) => openTimes.set(relay, openTimes.get(relay) ?? 3000));
+    if (openTimes.size < 50) addFallbackRelays(openTimes);
     
-    let relayList = Array.from(onlineRelays);
-    if (relayList.length < 50) {
-      const fallbackRelays = getFallbackRelays();
-      fallbackRelays.forEach(relay => onlineRelays.add(relay));
-      relayList = Array.from(onlineRelays);
+    const now = Date.now();
+    for (const [relay, until] of silentRelays) {
+      if (until <= now) silentRelays.delete(relay);
     }
-    
+    const relayList = orderRelays(openTimes);
     console.log(`Found ${relayList.length} total relays for blasting`);
     relayCache.set("relay_list", relayList, 600000); // Cache for 10 minutes
     return relayList;
     
   } catch (error) {
     console.error("Error fetching relays via NIP-66:", error);
-    return getFallbackRelays();
+    addFallbackRelays(openTimes);
+    return orderRelays(openTimes);
   }
 }
 
-async function discoverMonitors() {
+async function discoverMonitors(slots) {
   const knownMonitors = [];
   const discoveredMonitors = new Set(knownMonitors);
   
@@ -2148,7 +2191,7 @@ async function discoverMonitors() {
     
     const queryPromises = bootstrapRelays.map(async (relayUrl) => {
       try {
-        const events = await queryRelay(relayUrl, monitorFilters);
+        const events = await queryRelay(relayUrl, monitorFilters, slots);
         events.forEach(event => {
           discoveredMonitors.add(event.pubkey);
         });
@@ -2165,17 +2208,19 @@ async function discoverMonitors() {
   return Array.from(discoveredMonitors);
 }
 
-async function queryRelay(relayUrl, filters) {
+async function queryRelay(relayUrl, filters, slots) {
+  await slots.acquire({ position: -1 });
   return new Promise((resolve) => {
     const events = [];
     let socket;
     let timeout;
+    let finished = false;
     
     const cleanup = () => {
       if (timeout) clearTimeout(timeout);
-      if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.close();
-      }
+      if (!finished) slots.release();
+      finished = true;
+      closeSocket(socket);
       resolve(events);
     };
     
@@ -2282,30 +2327,42 @@ function getFallbackRelays() {
 
 var Semaphore = class {
   constructor(maxConcurrency) {
-    this.maxConcurrency = maxConcurrency;
-    this.currentlyRunning = 0;
-    this.queue = [];
+    this.free = maxConcurrency;
+    this.waiting = [];
   }
-  async acquire() {
-    if (this.currentlyRunning >= this.maxConcurrency) {
-      await new Promise((resolve) => this.queue.push(resolve));
+  async acquire(job) {
+    if (this.free > 0) {
+      this.free--;
+      return;
     }
-    this.currentlyRunning++;
+    await new Promise((resolve) => this.waiting.push({ job, resolve }));
   }
   release() {
-    this.currentlyRunning--;
-    if (this.queue.length > 0) {
-      const next = this.queue.shift();
-      next();
+    if (this.waiting.length === 0) {
+      this.free++;
+      return;
     }
+    let next = 0;
+    for (let i = 1; i < this.waiting.length; i++) {
+      if (this.waiting[i].job.position < this.waiting[next].job.position) next = i;
+    }
+    this.waiting.splice(next, 1)[0].resolve();
   }
 };
+
+function closeSocket(socket) {
+  try {
+    socket?.close();
+  } catch {
+  }
+}
 
 addEventListener("fetch", (event) => {
   const { request } = event;
   const url = new URL(request.url);
   if (url.pathname === "/") {
     if (request.headers.get("Upgrade") === "websocket") {
+      ownHostnames.add(url.hostname);
       event.respondWith(handleWebSocket(event, request));
     } else if (request.headers.get("Accept") === "application/nostr+json") {
       event.respondWith(handleRelayInfoRequest());
@@ -2346,6 +2403,7 @@ async function serveFavicon() {
 
 var relayCache = {
   _cache: {},
+  _nextSweep: 0,
   get(key) {
     const item = this._cache[key];
     if (item && item.expires > Date.now()) {
@@ -2354,6 +2412,13 @@ var relayCache = {
     return null;
   },
   set(key, value, ttl = 6e4) {
+    const now = Date.now();
+    if (now >= this._nextSweep) {
+      this._nextSweep = now + 6e4;
+      for (const cachedKey in this._cache) {
+        if (this._cache[cachedKey].expires <= now) delete this._cache[cachedKey];
+      }
+    }
     this._cache[key] = {
       value,
       expires: Date.now() + ttl
@@ -2381,28 +2446,60 @@ var rateLimiter = class {
   }
   refill() {
     const now = Date.now();
-    const elapsedTime = now - this.lastRefillTime;
-    const tokensToAdd = Math.floor(elapsedTime * this.fillRate);
+    const tokensToAdd = Math.max(0, now - this.lastRefillTime) * this.fillRate;
     this.tokens = Math.min(this.capacity, this.tokens + tokensToAdd);
     this.lastRefillTime = now;
   }
 };
 
-var pubkeyRateLimiter = new rateLimiter(10 / 6e4, 10);
+var pubkeyRateLimit = { rate: 10 / 6e4, capacity: 10 };
+var connectionRateLimit = { rate: 60 / 6e4, capacity: 60 };
 var excludedRateLimitKinds = [];
+var maxMessageLength = 524288;
+var maxActiveBlasts = 10;
+var maxOutgoingConnections = 8e3;
+var pubkeyRateLimiters = /* @__PURE__ */ new Map();
+
+function isPubkeyRateLimited(pubkey) {
+  let limiter = pubkeyRateLimiters.get(pubkey);
+  if (!limiter) {
+    if (pubkeyRateLimiters.size >= 1e4) {
+      const idleSince = Date.now() - pubkeyRateLimit.capacity / pubkeyRateLimit.rate;
+      for (const [key, { lastRefillTime }] of pubkeyRateLimiters) {
+        if (lastRefillTime <= idleSince) pubkeyRateLimiters.delete(key);
+      }
+      if (pubkeyRateLimiters.size >= 1e4) pubkeyRateLimiters.clear();
+    }
+    limiter = new rateLimiter(pubkeyRateLimit.rate, pubkeyRateLimit.capacity);
+    pubkeyRateLimiters.set(pubkey, limiter);
+  }
+  return !limiter.removeToken();
+}
 
 async function handleWebSocket(event, request) {
   const { 0: client, 1: server } = new WebSocketPair();
+  const connection = {
+    server,
+    limiter: new rateLimiter(connectionRateLimit.rate, connectionRateLimit.capacity),
+    slots: new Semaphore(6),
+    relays: null,
+    blasts: [],
+    outgoing: 0
+  };
   server.accept();
   server.addEventListener("message", async (messageEvent) => {
     event.waitUntil(
       (async () => {
         try {
+          if (messageEvent.data.length > maxMessageLength) {
+            sendError(server, "The message is too large");
+            return;
+          }
           const message = JSON.parse(messageEvent.data);
           const messageType = message[0];
           switch (messageType) {
             case "EVENT":
-              await processEvent(message[1], server);
+              await processEvent(message[1], connection);
               break;
             case "REQ":
               await processReq(message, server);
@@ -2430,36 +2527,50 @@ async function handleWebSocket(event, request) {
   });
 }
 
-async function processEvent(event, server) {
+async function processEvent(event, connection) {
+  const { server } = connection;
+  if (!isWellFormedEvent(event)) {
+    if (typeof event?.id === "string") sendOK(server, event.id, false, "invalid: the event is malformed");
+    else sendError(server, "The event is malformed");
+    return;
+  }
   try {
-    if (!excludedRateLimitKinds.includes(event.kind)) {
-      if (!pubkeyRateLimiter.removeToken()) {
-        sendOK(server, event.id, false, "Rate limit exceeded. Please try again later.");
-        return;
-      }
-    }
-    const cacheKey = `event:${event.id}`;
-    const cachedEvent = relayCache.get(cacheKey);
-    if (cachedEvent) {
-      sendOK(server, event.id, false, "Duplicate. Event dropped.");
+    if (!connection.limiter.removeToken()) {
+      sendOK(server, event.id, false, "rate-limited: too many events on this connection, please try again later");
       return;
     }
-    const isValidSignature = await verifyEventSignature(event);
-    if (isValidSignature) {
-      relayCache.set(cacheKey, event);
-      sendOK(server, event.id, true, "Event received successfully for processing.");
-      const relays = await fetchRelays();
-      if (relays.length > 0) {
-        await blastEventToRelays(event, server, relays);
-      } else {
-        sendError(server, "No relays available.");
-      }
-    } else {
-      sendOK(server, event.id, false, "Invalid: signature verification failed.");
+    const messageHash = await hashEvent(event);
+    if (bytesToHex2(messageHash) !== event.id) {
+      sendOK(server, event.id, false, "invalid: the event id does not match the event");
+      return;
     }
+    const refusal = refusalReason(event);
+    if (refusal) {
+      sendOK(server, event.id, false, refusal);
+      return;
+    }
+    const cacheKey = `event:${event.id}`;
+    if (relayCache.get(cacheKey)) {
+      sendOK(server, event.id, true, "duplicate: this event is already being passed on");
+      return;
+    }
+    if (!verifyEventSignature(event, messageHash)) {
+      sendOK(server, event.id, false, "invalid: signature verification failed");
+      return;
+    }
+    if (!excludedRateLimitKinds.includes(event.kind) && isPubkeyRateLimited(event.pubkey)) {
+      sendOK(server, event.id, false, "rate-limited: too many events from this pubkey, please try again later");
+      return;
+    }
+    relayCache.set(cacheKey, true);
+    sendOK(server, event.id, true, "Event received successfully for processing.");
+    connection.relays ??= fetchRelays(connection.slots).finally(() => {
+      connection.relays = null;
+    });
+    await blastEventToRelays(event, connection, await connection.relays);
   } catch (error) {
     console.error("Error in EVENT processing:", error);
-    sendOK(server, event.id, false, `Error: EVENT processing failed - ${error.message}`);
+    sendOK(server, event.id, false, `error: EVENT processing failed - ${error.message}`);
   }
 }
 
@@ -2483,145 +2594,109 @@ async function closeSubscription(subscriptionId, server) {
   }
 }
 
-async function blastEventToRelays(event, server, relays) {
-  if (!isPubkeyAllowed(event.pubkey)) {
-    sendOK(server, event.id, false, "Denied. The pubkey is not allowed.");
-    return;
-  }
-  if (!isEventKindAllowed(event.kind)) {
-    sendOK(server, event.id, false, `Denied. Event kind ${event.kind} is not allowed.`);
-    return;
-  }
-  if (containsBlockedContent(event)) {
-    sendOK(server, event.id, false, "Denied. The event contains blocked content.");
-    return;
-  }
+async function blastEventToRelays(event, connection, relays) {
+  const now = Date.now();
+  const targets = relays.filter((relay) => mainRelays.includes(relay) || !(silentRelays.get(relay) > now));
+  const blast = { position: 0, stopped: false };
+  connection.blasts.push(blast);
+  if (connection.blasts.length > maxActiveBlasts) connection.blasts.shift().stopped = true;
 
   let successCount = 0;
   let failureCount = 0;
-  let timedOut = false;
   const startTime = Date.now();
-  const semaphore = new Semaphore(5);
-  
-  const blastPromises = relays.map(async (relayUrl) => {
-    await semaphore.acquire();
-    
-    try {
-      const success = await blastToSingleRelay(event, relayUrl);
-      if (success) {
-        successCount++;
-      } else {
-        failureCount++;
-      }
-    } catch (error) {
-      failureCount++;
-      console.error(`Failed to blast to ${relayUrl}:`, error);
-    } finally {
-      semaphore.release();
-    }
-  });
 
+  const blastInTurn = async () => {
+    while (!blast.stopped && blast.position < targets.length) {
+      await connection.slots.acquire(blast);
+      if (blast.stopped || blast.position >= targets.length) {
+        connection.slots.release();
+        return;
+      }
+      connection.outgoing++;
+      if (await blastToSingleRelay(event, targets[blast.position++], connection.slots)) successCount++;
+      else failureCount++;
+    }
+  };
+
+  const finished = Promise.all(Array.from({ length: 12 }, blastInTurn)).then(() => {
+    connection.blasts = connection.blasts.filter((active) => active !== blast);
+  });
   const timeoutPromise = new Promise((resolve) => 
     setTimeout(() => resolve('timeout'), 28000)
   );
   
-  const result = await Promise.race([
-    Promise.all(blastPromises),
-    timeoutPromise
-  ]);
-  
-  if (result === 'timeout') {
-    timedOut = true;
-    console.log('Blast timeout reached after 28 seconds');
-  }
-  
+  const timedOut = await Promise.race([finished, timeoutPromise]) === 'timeout';
   const duration = Date.now() - startTime;
   const message = timedOut 
-    ? `Event blast timed out. Sent to ${successCount}/${relays.length} relays`
-    : `Event blasted to ${successCount}/${relays.length} relays in ${duration}ms`;
+    ? `Event blast timed out. Sent to ${successCount}/${targets.length} relays`
+    : `Event blasted to ${successCount}/${targets.length} relays in ${duration}ms`;
     
   console.log(`Blast ${timedOut ? 'results' : 'complete'}: ${successCount} success, ${failureCount} failures`);
-  sendOK(server, event.id, true, message);
+  sendOK(connection.server, event.id, true, message);
+  await finished;
+  if (connection.outgoing >= maxOutgoingConnections && connection.blasts.length === 0) {
+    connection.server.close(1012, "Reconnect to send more events");
+  }
 }
 
-async function blastToSingleRelay(event, relayUrl) {
-  return new Promise((resolve) => {
-    let socket;
-    let isResolved = false;
-    
-    const timeout = setTimeout(() => {
-      if (!isResolved) {
-        isResolved = true;
-        if (socket && socket.readyState === WebSocket.OPEN) {
-          socket.close();
-        }
-        resolve(false);
-      }
-    }, 3000);
-    
-    try {
-      socket = new WebSocket(relayUrl);
-      
-      socket.addEventListener("open", () => {
-        try {
-          const eventMessage = JSON.stringify(["EVENT", event]);
-          socket.send(eventMessage);
-          
-          setTimeout(() => {
-            if (!isResolved) {
-              isResolved = true;
-              clearTimeout(timeout);
-              socket.close();
-              resolve(true);
-            }
-          }, 100);
-        } catch (error) {
-          if (!isResolved) {
-            isResolved = true;
-            clearTimeout(timeout);
-            resolve(false);
-          }
-        }
-      });
-      
-      socket.addEventListener("error", () => {
-        if (!isResolved) {
-          isResolved = true;
-          clearTimeout(timeout);
-          resolve(false);
-        }
-      });
-      
-      socket.addEventListener("close", () => {
-        if (!isResolved) {
-          isResolved = true;
-          clearTimeout(timeout);
-          resolve(false);
-        }
-      });
-      
-    } catch (error) {
-      if (!isResolved) {
-        isResolved = true;
-        clearTimeout(timeout);
-        resolve(false);
-      }
-    }
-  });
-}
+async function blastToSingleRelay(event, relayUrl, slots) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => {
+    silentRelays.set(relayUrl, Date.now() + 600000);
+    controller.abort();
+  }, 3000);
 
-async function verifyEventSignature(event) {
+  let response;
   try {
-    const signatureBytes = hexToBytes2(event.sig);
-    const serializedEventData = serializeEventForSigning(event);
-    const messageHashBuffer = await crypto.subtle.digest(
-      "SHA-256",
-      new TextEncoder().encode(serializedEventData)
-    );
-    const messageHash = new Uint8Array(messageHashBuffer);
-    const publicKeyBytes = hexToBytes2(event.pubkey);
-    const signatureIsValid = schnorr.verify(signatureBytes, messageHash, publicKeyBytes);
-    return signatureIsValid;
+    response = await fetch(relayUrl.replace(/^ws/, "http"), {
+      headers: { Upgrade: "websocket" },
+      signal: controller.signal
+    });
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+    slots.release();
+  }
+
+  const socket = response.webSocket;
+  try {
+    if (!socket) {
+      await response.body?.cancel();
+      return false;
+    }
+    socket.accept();
+    socket.send(JSON.stringify(["EVENT", event]));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    closeSocket(socket);
+  }
+}
+
+function isWellFormedEvent(event) {
+  const isHex = (value, length) => typeof value === "string" && value.length === length && /^[a-f0-9]+$/.test(value);
+  return event !== null && typeof event === "object" &&
+    isHex(event.id, 64) && isHex(event.pubkey, 64) && isHex(event.sig, 128) &&
+    Number.isInteger(event.kind) && event.kind >= 0 && event.kind <= 65535 &&
+    Number.isInteger(event.created_at) && typeof event.content === "string" &&
+    Array.isArray(event.tags) && event.tags.every((tag) => Array.isArray(tag) && tag.every((item) => typeof item === "string"));
+}
+
+async function hashEvent(event) {
+  const serializedEventData = serializeEventForSigning(event);
+  const messageHashBuffer = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(serializedEventData)
+  );
+  return new Uint8Array(messageHashBuffer);
+}
+
+function verifyEventSignature(event, messageHash) {
+  try {
+    return schnorr.verify(hexToBytes2(event.sig), messageHash, hexToBytes2(event.pubkey));
   } catch (error) {
     console.error("Error verifying event signature:", error);
     return false;
@@ -2649,16 +2724,28 @@ function hexToBytes2(hexString) {
   return bytes2;
 }
 
+function bytesToHex2(bytes2) {
+  return Array.from(bytes2, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function send(server, message) {
+  try {
+    server.send(JSON.stringify(message));
+  } catch {
+    console.log("The client has disconnected");
+  }
+}
+
 function sendOK(server, eventId, status, message) {
-  server.send(JSON.stringify(["OK", eventId, status, message]));
+  send(server, ["OK", eventId, status, message]);
 }
 
 function sendError(server, message) {
-  server.send(JSON.stringify(["NOTICE", message]));
+  send(server, ["NOTICE", message]);
 }
 
 function sendNotice(server, message) {
-  server.send(JSON.stringify(["NOTICE", message]));
+  send(server, ["NOTICE", message]);
 }
 
 function sendEOSE(server) {
