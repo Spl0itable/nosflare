@@ -2452,7 +2452,7 @@ var rateLimiter = class {
   }
 };
 
-var pubkeyRateLimit = { rate: 10 / 6e4, capacity: 10 };
+var pubkeyRateLimit = { rate: 25 / 6e4, capacity: 25 };
 var connectionRateLimit = { rate: 60 / 6e4, capacity: 60 };
 var excludedRateLimitKinds = [];
 var maxMessageLength = 524288;
